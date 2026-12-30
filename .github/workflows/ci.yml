@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo test -p tinyasr
+      - run: cargo build --release -p tinyasr
+      - name: wasm simd128
+        run: RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
+      - name: wasm relaxed-simd
+        run: RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
+
+  accuracy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/otolith/models
+          key: otolith-models-${{ hashFiles('models.json') }}
+      - name: Fetch models
+        run: python3 scripts/fetch-models.py "$HOME/.cache/otolith/models" en-ru-uk.tzf.gz hi-mr-ur.tzf.gz ar.tzf.gz zh.tzf.gz silero_vad.onnx.gz
+      - name: FLEURS accuracy and #107 fixtures
+        run: |
+          OTOLITH_MODEL_DIR="$HOME/.cache/otolith/models" \
+          MALLOC_ARENA_MAX=1 \
+          cargo test --release -p tinyasr --test fleurs -- --ignored --nocapture --test-threads=1
+
+  long-audio:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/otolith/models
+          key: otolith-models-${{ hashFiles('models.json') }}
+      - name: Fetch models
+        run: python3 scripts/fetch-models.py "$HOME/.cache/otolith/models" en-ru-uk.tzf.gz silero_vad.onnx.gz
+      - name: One-hour file memory test
+        run: |
+          OTOLITH_MODEL_DIR="$HOME/.cache/otolith/models" \
+          MALLOC_ARENA_MAX=1 \
+          cargo test --release -p tinyasr --test long_audio -- --ignored --nocapture

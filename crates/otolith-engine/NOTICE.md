@@ -28,3 +28,8 @@ Changes from upstream, made before Phase 1 review:
   `src/session.rs` (`compress_lead_pad`, `keep_first_word_before_cut`,
   `overdue_needs_cap_and_quarter`, `cap_cut_with_few_or_no_words`,
   `keeps_last_second_before_silence`).
+- Memory bounds in `src/model.rs` and `src/pool.rs`: serialized full-context
+  encoder passes behind a per-model lock so concurrent files share one decode
+  workspace; attention heads and front-end convolution blocks run serially to
+  avoid multiplying large temporary buffers; temporary pool retention disabled
+  while per-file workspace is measured under 10 MiB.

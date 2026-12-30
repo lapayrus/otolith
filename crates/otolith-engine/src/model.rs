@@ -609,8 +609,9 @@ impl AttnWeights {
         let np = left + 2 * t - 1;
         let p = self.pos.apply(pe, np);
         let mut out = zeros(h * t * tk);
-        // heads: one task each
-        crate::par::chunks_mut(&mut out, t * tk, h * t * tk * (qd + pd), |hh, out| {
+        // heads one after another: the weights of a long piece are large, and parallel heads multiply them
+        for hh in 0..h {
+            let out = &mut out[hh * t * tk..(hh + 1) * t * tk];
             let (mut qh, mut pt) = (zeros(t * qd), zeros(pd * np));
             // content scores: Q_h (t x qd) K_h^T, as one product
             for i in 0..t {
@@ -641,7 +642,7 @@ impl AttnWeights {
                 crate::kernels::softmax_inplace(row);
             }
             [qh, pt].into_iter().for_each(give);
-        });
+        }
         [y, k, p].into_iter().for_each(give);
         out
     }
@@ -1039,8 +1040,8 @@ fn conv3c<const CIN: usize>(x: &[f32], t: usize, f: usize, lin: &Linear, st: usi
     let tb = ((1 << 18) / (fo * 9 * cin)).max(1);
     let n = lin.n();
     let mut y = zeros((to + 2 * pad) * fo * n);
-    // blocks of tb output time rows: one task each
-    crate::par::chunks_mut(&mut y[pad * fo * n..(pad + to) * fo * n], tb * fo * n, to * fo * 9 * cin * n, |blk, yo| {
+    // blocks of tb output time rows, one after another to keep the front end's peak memory small
+    for (blk, yo) in y[pad * fo * n..(pad + to) * fo * n].chunks_mut(tb * fo * n).enumerate() {
         let (i0, nb) = (blk * tb, yo.len() / (fo * n));
         let mut col = zeros(nb * fo * 9 * cin);
         for i in i0..i0 + nb {
@@ -1066,7 +1067,7 @@ fn conv3c<const CIN: usize>(x: &[f32], t: usize, f: usize, lin: &Linear, st: usi
         yo.copy_from_slice(&yb);
         give(col);
         give(yb);
-    });
+    }
     (y, to, fo)
 }
 
@@ -1323,6 +1324,9 @@ struct DecConv2 {
 }
 
 pub struct Model {
+    /// Full-context passes share one bounded workspace: concurrent files queue here instead of each allocating a copy.
+    #[cfg(feature = "std")]
+    encode_lock: std::sync::Mutex<()>,
     head: Option<Head>,
     embed: Option<Embed>,
     stacks: Vec<Stack>,
@@ -1766,6 +1770,8 @@ impl Model {
         let head = Head::load(&mut w, enc_dim, dec_dim)?;
         let (vad_on, vad_off) = vad_thresholds(&w.text)?;
         Ok(Model {
+            #[cfg(feature = "std")]
+            encode_lock: std::sync::Mutex::new(()),
             head,
             embed,
             stacks,
@@ -1841,6 +1847,8 @@ impl Model {
 
     /// Full-context encoder output (frames at 25 Hz x 512) for fbank features (t x 80).
     pub fn encode_full(&self, feats: &[f32], t: usize, lang: usize) -> (Vec<f32>, usize) {
+        #[cfg(feature = "std")]
+        let _encode = self.encode_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(z) = &self.zap {
             return z.encode(feats, t, &self.lang_vec[lang], 0, 0);
         }

@@ -62,8 +62,9 @@ mod imp {
 
     /// Smaller buffers are the allocator's business (values).
     const MIN: usize = 4096;
-    /// Values kept at most (12 MiB).
-    const CAP: usize = 3 << 20;
+    // shortcut: buffers are not retained between passes while per-file workspace is held under 10 MiB; restore a
+    // bounded shared pool once the decode workspace itself is smaller.
+    const CAP: usize = 0;
 
     struct Pool {
         free: Vec<Vec<f32>>,
