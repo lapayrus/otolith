@@ -2,14 +2,14 @@
 
 Private speech-to-text for Laravel, then Go and Rust. One Rust core ([tinyasr](https://github.com/dkaraush/tinyasr), pinned as `crates/otolith-engine`) with native and browser builds.
 
-See [PLAN.md](PLAN.md) for the full design, phases and release conditions.
+Plan, phases, items and completion status live in the [Otolith Roadmap project](https://github.com/users/lapayrus/projects/8) (phase items are tracked as GitHub issues #1-#45).
 
 ## Layout
 
 - `crates/otolith-engine/` — pinned copy of tinyasr plus our patches; `NOTICE.md` lists every change.
 - `crates/otolith-wasm/` — browser build of the engine (wasm32).
 
-## Phase 1: prove it
+## Development checks
 
 Tests and builds need the wasm target once:
 
