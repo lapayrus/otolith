@@ -21,6 +21,10 @@ Changes from upstream, made before Phase 1 review:
   time grow without limit when the VAD hears speech but the model writes no
   words): `src/session.rs` keeps heard words and drops the audio when no cut is
   possible after CAP.
-- Fixed issue #107 bug 1 in `src/file.rs`/`src/session.rs`: speech that starts
-  mid-speech without a VAD-flagged lead-in gets enough lead silence to be
-  decoded.
+- Fixed issue #107 bug 1 in `src/file.rs`/`src/session.rs`: combined PR #109's
+  decode lead-silence padding with PR #84's retained VAD lead-in so speech that
+  starts mid-speech without a VAD-flagged lead-in gets enough lead silence.
+- Added unit regression tests for the fixes above in `src/file.rs` and
+  `src/session.rs` (`compress_lead_pad`, `keep_first_word_before_cut`,
+  `overdue_needs_cap_and_quarter`, `cap_cut_with_few_or_no_words`,
+  `keeps_last_second_before_silence`).
