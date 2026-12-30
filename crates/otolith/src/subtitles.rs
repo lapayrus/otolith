@@ -44,25 +44,48 @@ fn cues(words: &[Word]) -> Vec<Cue> {
     while start < words.len() {
         let mut end = start;
         let mut chars = 0usize;
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        let mut line_chars = 0usize;
         while end < words.len() {
             let word = &words[end];
+            let text = word.text.trim();
+            let text_chars = text.chars().count();
             if end > start {
                 let previous = &words[end - 1];
                 if word.start - previous.end > PAUSE_SECONDS
                     || word.end - words[start].start > MAX_CUE_SECONDS
+                    || chars + text_chars + usize::from(!word.join) > MAX_CUE_CHARS
                 {
                     break;
                 }
-                let extra = word.text.chars().count() + usize::from(!word.join);
-                if chars + extra > MAX_CUE_CHARS {
+            }
+            let joined = word.join || line.is_empty();
+            let needed = text_chars + usize::from(!joined);
+            let wraps = !line.is_empty() && line_chars + needed > MAX_LINE_CHARS;
+            if wraps {
+                if !lines.is_empty() {
                     break;
                 }
+                lines.push(std::mem::take(&mut line));
+                line.push_str(text);
+                line_chars = text_chars;
+            } else {
+                if !joined {
+                    line.push(' ');
+                    line_chars += 1;
+                }
+                line.push_str(text);
+                line_chars += text_chars;
             }
-            chars += word.text.chars().count() + usize::from(end > start && !word.join);
+            chars += text_chars + usize::from(end > start && !word.join);
             end += 1;
             if is_sentence_end(&word.text) {
                 break;
             }
+        }
+        if !line.is_empty() {
+            lines.push(line);
         }
 
         let slice = &words[start..end];
@@ -71,41 +94,11 @@ fn cues(words: &[Word]) -> Vec<Cue> {
         cues.push(Cue {
             start_ms,
             end_ms,
-            lines: wrap(slice),
+            lines,
         });
         start = end;
     }
     cues
-}
-
-fn wrap(words: &[Word]) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    let mut line = String::new();
-    let mut line_chars = 0usize;
-    for word in words {
-        let text = word.text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        let joined = word.join || line.is_empty();
-        let chars = text.chars().count() + usize::from(!joined);
-        if !line.is_empty() && line_chars + chars > MAX_LINE_CHARS {
-            lines.push(std::mem::take(&mut line));
-            line.push_str(text);
-            line_chars = text.chars().count();
-        } else {
-            if !joined {
-                line.push(' ');
-                line_chars += 1;
-            }
-            line.push_str(text);
-            line_chars += text.chars().count();
-        }
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
 }
 
 fn is_sentence_end(text: &str) -> bool {

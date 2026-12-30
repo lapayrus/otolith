@@ -96,6 +96,30 @@ fn vtt_wraps_lines_and_uses_dot_timestamps() {
 }
 
 #[test]
+fn cue_never_has_more_than_two_lines() {
+    let long = "x".repeat(42);
+    let transcript = Transcript::new([
+        word("a", 0.0, 0.2, false),
+        word(&long, 0.2, 0.4, false),
+        word("c", 0.4, 0.6, false),
+    ]);
+    for subtitles in [transcript.to_srt(), transcript.to_vtt()] {
+        for block in subtitles
+            .split("\n\n")
+            .filter(|block| !block.trim().is_empty())
+        {
+            let text_lines = block
+                .lines()
+                .skip_while(|line| !line.contains(" --> "))
+                .skip(1)
+                .count();
+            assert!(text_lines <= 2, "cue has {text_lines} lines: {block}");
+        }
+    }
+    assert_eq!(transcript.to_srt().matches(" --> ").count(), 2);
+}
+
+#[test]
 fn empty_transcript_renders_valid_headers() {
     let transcript = Transcript::new([]);
     assert_eq!(transcript.text(), "");
