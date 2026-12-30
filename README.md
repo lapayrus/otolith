@@ -7,6 +7,7 @@ Plan, phases, items and completion status live in the [Otolith Roadmap project](
 ## Layout
 
 - `crates/otolith-engine/` — pinned copy of tinyasr plus our patches; `NOTICE.md` lists every change.
+- `crates/otolith/` — public Rust API crate: transcription results, subtitles, custom vocabulary and language detection.
 - `crates/otolith-wasm/` — browser build of the engine (wasm32).
 
 ## Development checks
@@ -18,6 +19,7 @@ rustup target add wasm32-unknown-unknown
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test -p tinyasr
+cargo test -p otolith
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
 RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
 ```
@@ -25,7 +27,7 @@ RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --tar
 Models are not committed. Fetch pinned, SHA-256-checked models into a cache directory:
 
 ```bash
-python3 scripts/fetch-models.py ~/.cache/otolith/models en-ru-uk.tzf.gz hi-mr-ur.tzf.gz ar.tzf.gz zh.tzf.gz silero_vad.onnx.gz
+python3 scripts/fetch-models.py ~/.cache/otolith/models en-ru-uk.tzf.gz hi-mr-ur.tzf.gz ar.tzf.gz zh.tzf.gz silero_vad.onnx.gz tinylid.bin.gz tinypar.tpar.gz
 ```
 
 Model-backed tests (ignored by default; CI runs them):
@@ -33,6 +35,7 @@ Model-backed tests (ignored by default; CI runs them):
 ```bash
 OTOLITH_MODEL_DIR=~/.cache/otolith/models MALLOC_ARENA_MAX=1 cargo test --release -p tinyasr --test fleurs -- --ignored --nocapture
 OTOLITH_MODEL_DIR=~/.cache/otolith/models MALLOC_ARENA_MAX=1 cargo test --release -p tinyasr --test long_audio -- --ignored --nocapture
+OTOLITH_MODEL_DIR=~/.cache/otolith/models MALLOC_ARENA_MAX=1 cargo test --release -p otolith -- --ignored --nocapture
 ```
 
 On glibc servers set `MALLOC_ARENA_MAX=1` (or call `mallopt(M_ARENA_MAX, 1)` in the server entry point): without it,
