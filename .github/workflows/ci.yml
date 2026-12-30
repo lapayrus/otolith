@@ -22,6 +22,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --target wasm32-unknown-unknown --release -p otolith-wasm -- -D warnings
+      - run: cargo test -p otolith
 
   engine:
     runs-on: ubuntu-latest
@@ -50,12 +51,17 @@ jobs:
           path: ~/.cache/otolith/models
           key: otolith-models-${{ hashFiles('models.json') }}
       - name: Fetch models
-        run: python3 scripts/fetch-models.py "$HOME/.cache/otolith/models" en-ru-uk.tzf.gz hi-mr-ur.tzf.gz ar.tzf.gz zh.tzf.gz silero_vad.onnx.gz
+        run: python3 scripts/fetch-models.py "$HOME/.cache/otolith/models" en-ru-uk.tzf.gz hi-mr-ur.tzf.gz ar.tzf.gz zh.tzf.gz silero_vad.onnx.gz tinylid.bin.gz tinypar.tpar.gz
       - name: FLEURS accuracy and #107 fixtures
         run: |
           OTOLITH_MODEL_DIR="$HOME/.cache/otolith/models" \
           MALLOC_ARENA_MAX=1 \
           cargo test --release -p tinyasr --test fleurs -- --ignored --nocapture --test-threads=1
+      - name: Public Rust API model test
+        run: |
+          OTOLITH_MODEL_DIR="$HOME/.cache/otolith/models" \
+          MALLOC_ARENA_MAX=1 \
+          cargo test --release -p otolith -- --ignored --nocapture
 
   long-audio:
     runs-on: ubuntu-latest

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/otolith",
     "crates/otolith-engine",
     "crates/otolith-wasm",
 ]
