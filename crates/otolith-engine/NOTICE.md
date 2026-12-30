@@ -1,0 +1,26 @@
+Otolith includes a pinned copy of tinyasr (https://github.com/dkaraush/tinyasr)
+at commit c2e03f26442ab2e4b9e14c3919a85eede2f86d84, licensed under the Apache
+License 2.0. The copy lives in `crates/otolith-engine/`.
+
+Changes from upstream, made before Phase 1 review:
+
+- Applied upstream PR #109 (fix(file): flush the tail after an internal pause at
+  finish, for issue #107 bug 2): `src/file.rs` decodes an audible tail at EOF
+  even when the VAD never opened on it; `src/session.rs` pads `compress` output
+  with up to 13 frames of lead silence and adds a unit test.
+- Applied upstream PR #132 (fix(session): keep the first word after a cut when
+  re-decoding, for issue #30): `src/session.rs` keeps words up to 250 ms before
+  the cut unless they are one of the last frozen words.
+- Applied upstream PR #84 (Preserve the first word when feeding audio in chunks
+  in file mode): `src/file.rs` keeps the last second of VAD-unflagged audio
+  before EOF while speech has not started.
+- Applied upstream PR #77 (fix(session): redecode overdue regions instead of
+  waiting out the gap, for issue #72): `src/session.rs` re-decodes when the open
+  region is over CAP and a quarter CAP of new audio has arrived.
+- Applied the fix from issue #127 (live session: open region, memory and decode
+  time grow without limit when the VAD hears speech but the model writes no
+  words): `src/session.rs` keeps heard words and drops the audio when no cut is
+  possible after CAP.
+- Fixed issue #107 bug 1 in `src/file.rs`/`src/session.rs`: speech that starts
+  mid-speech without a VAD-flagged lead-in gets enough lead silence to be
+  decoded.

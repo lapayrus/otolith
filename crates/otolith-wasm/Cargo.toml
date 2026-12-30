@@ -1,0 +1,14 @@
+[package]
+name = "otolith-wasm"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# The browser build of the engine: its C API plus buffers that JavaScript can fill. See `web/`.
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+tinyasr = { path = "../otolith-engine", features = ["c-api"] }
+
