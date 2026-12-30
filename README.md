@@ -11,10 +11,12 @@ Plan, phases, items and completion status live in the [Otolith Roadmap project](
 
 ## Development checks
 
-Tests and builds need the wasm target once:
+Tests, lint and builds need the wasm target once:
 
 ```bash
 rustup target add wasm32-unknown-unknown
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test -p tinyasr
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
 RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm

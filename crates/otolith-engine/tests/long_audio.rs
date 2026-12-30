@@ -9,7 +9,13 @@ use tinyasr::Transcription;
 
 fn peak_mib() -> Option<f64> {
     let s = fs::read_to_string("/proc/self/status").ok()?;
-    let kb: f64 = s.lines().find(|l| l.starts_with("VmHWM:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    let kb: f64 = s
+        .lines()
+        .find(|l| l.starts_with("VmHWM:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
     Some(kb / 1024.0)
 }
 
@@ -28,19 +34,26 @@ fn one_hour_file_memory_bounded() {
         let take = audio.len().min(total - sent);
         t.push(&audio[..take]);
         sent += take;
-        while let Some(w) = t.next() {
+        for w in t.by_ref() {
             words += w.len();
         }
         if sent % (60 * 16000) < audio.len() {
-            eprintln!("{:.0} min: {words} words, peak {:.0} MiB", sent as f64 / 960000.0, peak_mib().unwrap_or(0.0));
+            eprintln!(
+                "{:.0} min: {words} words, peak {:.0} MiB",
+                sent as f64 / 960000.0,
+                peak_mib().unwrap_or(0.0)
+            );
         }
     }
     t.finish();
-    while let Some(w) = t.next() {
+    for w in t {
         words += w.len();
     }
     let peak = peak_mib().unwrap_or(0.0);
-    eprintln!("1 hour done: {words} words, peak {:.0} MiB (before {:.0} MiB)", peak, before);
+    eprintln!(
+        "1 hour done: {words} words, peak {:.0} MiB (before {:.0} MiB)",
+        peak, before
+    );
     assert!(words > 1000, "too few words decoded for one hour: {words}");
     if peak > 0.0 {
         assert!(peak <= 150.0, "one-hour peak RSS {peak:.0} MiB > 150 MiB");

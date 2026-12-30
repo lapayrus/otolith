@@ -33,3 +33,5 @@ Changes from upstream, made before Phase 1 review:
   workspace; attention heads and front-end convolution blocks run serially to
   avoid multiplying large temporary buffers; temporary pool retention disabled
   while per-file workspace is measured under 10 MiB.
+- Formatted the copy with rustfmt and fixed lint warnings (`cargo fmt --all`,
+  `cargo clippy`).

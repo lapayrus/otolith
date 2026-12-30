@@ -1,3 +1,6 @@
+// Shared helpers are compiled into each integration test binary, so each binary uses only some of them.
+#![allow(dead_code)]
+
 // Shared helpers for the model-backed regression tests.
 
 use std::fs;
@@ -21,8 +24,13 @@ pub fn load_models(model_file: &str) -> Models {
     let dir = model_dir();
     let asr = dir.join(model_file);
     let vad = dir.join("silero_vad.onnx");
-    Models::load_file(&asr, &vad)
-        .unwrap_or_else(|e| panic!("cannot load {} and {}: {e} (run scripts/fetch-models.py)", asr.display(), vad.display()))
+    Models::load_file(&asr, &vad).unwrap_or_else(|e| {
+        panic!(
+            "cannot load {} and {}: {e} (run scripts/fetch-models.py)",
+            asr.display(),
+            vad.display()
+        )
+    })
 }
 
 /// Read a mono 16 kHz PCM16 WAV file produced for fixtures into mono f32 samples.
@@ -49,10 +57,16 @@ pub fn read_wav(path: &Path) -> Vec<f32> {
         }
         pos += 8 + len + (len & 1);
     }
-    assert!(format_ok, "{}: expected mono 16 kHz PCM16 WAV", path.display());
+    assert!(
+        format_ok,
+        "{}: expected mono 16 kHz PCM16 WAV",
+        path.display()
+    );
     let (start, len) = data.unwrap_or_else(|| panic!("{}: no data chunk", path.display()));
     let data = &b[start..(start + len).min(b.len())];
-    data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect()
+    data.chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+        .collect()
 }
 
 pub fn transcribe(m: &Models, lang: &str, audio: &[f32], chunk: usize) -> String {
@@ -60,12 +74,12 @@ pub fn transcribe(m: &Models, lang: &str, audio: &[f32], chunk: usize) -> String
     let mut words = Vec::new();
     for c in audio.chunks(chunk.max(1)) {
         t.push(c);
-        while let Some(w) = t.next() {
+        for w in t.by_ref() {
             words.extend(w.into_iter().map(|w| w.text));
         }
     }
     t.finish();
-    while let Some(w) = t.next() {
+    for w in t {
         words.extend(w.into_iter().map(|w| w.text));
     }
     words.join(" ")
@@ -73,15 +87,40 @@ pub fn transcribe(m: &Models, lang: &str, audio: &[f32], chunk: usize) -> String
 
 fn noise(c: char) -> bool {
     c.is_ascii_punctuation()
-        || matches!(c, '।' | '၊' | '။' | '،' | '؛' | '؟' | '۔' | '。' | '、' | '“' | '”' | '‘' | '’' | '«' | '»' | '…' | '—' | '–')
+        || matches!(
+            c,
+            '।' | '၊'
+                | '။'
+                | '،'
+                | '؛'
+                | '؟'
+                | '۔'
+                | '。'
+                | '、'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '«'
+                | '»'
+                | '…'
+                | '—'
+                | '–'
+        )
 }
 
 pub fn normalize(text: &str, chars: bool) -> Vec<String> {
     let text = text.to_lowercase();
     if chars {
-        text.chars().filter(|c| !c.is_whitespace() && !noise(*c)).map(|c| c.to_string()).collect()
+        text.chars()
+            .filter(|c| !c.is_whitespace() && !noise(*c))
+            .map(|c| c.to_string())
+            .collect()
     } else {
-        text.split(|c: char| c.is_whitespace() || noise(c)).filter(|w| !w.is_empty()).map(str::to_string).collect()
+        text.split(|c: char| c.is_whitespace() || noise(c))
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 }
 
@@ -92,7 +131,11 @@ pub fn levenshtein(a: &[String], b: &[String]) -> usize {
         d[0] = i + 1;
         for (j, y) in b.iter().enumerate() {
             let cur = d[j + 1];
-            d[j + 1] = if x == y { prev } else { 1 + d[j].min(d[j + 1]).min(prev) };
+            d[j + 1] = if x == y {
+                prev
+            } else {
+                1 + d[j].min(d[j + 1]).min(prev)
+            };
             prev = cur;
         }
     }

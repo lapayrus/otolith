@@ -32,8 +32,16 @@ fn fleurs_wer() {
             n += 1;
         }
         let rate = errors as f64 / refs.max(1) as f64;
-        eprintln!("{lang} ({code}): {n} clips, WER {:.1}% ({errors}/{refs})", rate * 100.0);
-        assert!(rate <= max, "{lang} WER {:.1}% exceeds threshold {:.1}%", rate * 100.0, max * 100.0);
+        eprintln!(
+            "{lang} ({code}): {n} clips, WER {:.1}% ({errors}/{refs})",
+            rate * 100.0
+        );
+        assert!(
+            rate <= max,
+            "{lang} WER {:.1}% exceeds threshold {:.1}%",
+            rate * 100.0,
+            max * 100.0
+        );
     }
 }
 
@@ -48,8 +56,15 @@ fn bug107_mid_speech() {
     let got = transcribe(&m, "en", &audio, 64000);
     let (rate, e, r) = wer(reference, &got, false);
     eprintln!("#107 mid-speech: WER {:.1}% ({e}/{r}): {got}", rate * 100.0);
-    assert!(got.to_lowercase().contains("boulevard") && got.to_lowercase().contains("glass"), "opening words lost: {got}");
-    assert!(rate <= 0.40, "#107 mid-speech WER {:.1}% exceeds 40%", rate * 100.0);
+    assert!(
+        got.to_lowercase().contains("boulevard") && got.to_lowercase().contains("glass"),
+        "opening words lost: {got}"
+    );
+    assert!(
+        rate <= 0.40,
+        "#107 mid-speech WER {:.1}% exceeds 40%",
+        rate * 100.0
+    );
 }
 
 #[test]
@@ -62,8 +77,18 @@ fn bug107_tail_after_pause() {
     let audio = read_wav(&dir.join(file));
     let got = transcribe(&m, "en", &audio, 64000);
     let (rate, e, r) = wer(reference, &got, false);
-    eprintln!("#107 tail after pause: WER {:.1}% ({e}/{r}): {got}", rate * 100.0);
+    eprintln!(
+        "#107 tail after pause: WER {:.1}% ({e}/{r}): {got}",
+        rate * 100.0
+    );
     let lower = got.to_lowercase();
-    assert!(lower.contains("satellite") && lower.contains("insects") && lower.contains("mates"), "tail after pause lost: {got}");
-    assert!(rate <= 0.12, "#107 tail after pause WER {:.1}% exceeds 12%", rate * 100.0);
+    assert!(
+        lower.contains("satellite") && lower.contains("insects") && lower.contains("mates"),
+        "tail after pause lost: {got}"
+    );
+    assert!(
+        rate <= 0.12,
+        "#107 tail after pause WER {:.1}% exceeds 12%",
+        rate * 100.0
+    );
 }
