@@ -12,7 +12,8 @@ pub extern "C" fn tinyasr_alloc(n: usize) -> *mut u8 {
     unsafe { std::alloc::alloc(l) }
 }
 
-/// # Safety: p came from tinyasr_alloc(n).
+/// # Safety
+/// p came from tinyasr_alloc(n).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_dealloc(p: *mut u8, n: usize) {
     let l = core::alloc::Layout::from_size_align(n.max(1), 16).unwrap();
@@ -60,7 +61,8 @@ mod threads {
 
     /// The parallel-for to pass to tinyasr_set_parallel_for.
     #[unsafe(no_mangle)]
-    pub extern "C" fn tinyasr_web_parallel_for() -> unsafe extern "C" fn(*mut c_void, usize, Task, *mut c_void) {
+    pub extern "C" fn tinyasr_web_parallel_for()
+    -> unsafe extern "C" fn(*mut c_void, usize, Task, *mut c_void) {
         host
     }
 

@@ -73,7 +73,12 @@ mod imp {
         kept_i8: usize,
     }
 
-    static POOL: Mutex<Pool> = Mutex::new(Pool { free: Vec::new(), kept: 0, free_i8: Vec::new(), kept_i8: 0 });
+    static POOL: Mutex<Pool> = Mutex::new(Pool {
+        free: Vec::new(),
+        kept: 0,
+        free_i8: Vec::new(),
+        kept_i8: 0,
+    });
 
     fn lock() -> std::sync::MutexGuard<'static, Pool> {
         POOL.lock().unwrap_or_else(|e| e.into_inner())
@@ -85,13 +90,16 @@ mod imp {
             return None;
         }
         let mut p = lock();
-        let i = (0..p.free.len()).filter(|&i| (n..=2 * n).contains(&p.free[i].capacity())).min_by_key(|&i| p.free[i].capacity())?;
+        let i = (0..p.free.len())
+            .filter(|&i| (n..=2 * n).contains(&p.free[i].capacity()))
+            .min_by_key(|&i| p.free[i].capacity())?;
         let v = p.free.swap_remove(i);
         p.kept -= v.capacity();
         Some(v)
     }
 
     /// A buffer no longer needed.
+    #[allow(clippy::absurd_extreme_comparisons)] // CAP = 0 keeps the pool off; the bound stays for when it returns
     pub fn give(v: Vec<f32>) {
         let c = v.capacity();
         if c < MIN {
@@ -110,13 +118,16 @@ mod imp {
             return None;
         }
         let mut p = lock();
-        let i = (0..p.free_i8.len()).filter(|&i| (n..=2 * n).contains(&p.free_i8[i].capacity())).min_by_key(|&i| p.free_i8[i].capacity())?;
+        let i = (0..p.free_i8.len())
+            .filter(|&i| (n..=2 * n).contains(&p.free_i8[i].capacity()))
+            .min_by_key(|&i| p.free_i8[i].capacity())?;
         let v = p.free_i8.swap_remove(i);
         p.kept_i8 -= v.capacity();
         Some(v)
     }
 
     /// An `i8` buffer no longer needed.
+    #[allow(clippy::absurd_extreme_comparisons)] // CAP = 0 keeps the pool off; the bound stays for when it returns
     pub fn give_i8(v: Vec<i8>) {
         let c = v.capacity();
         if c < MIN {
@@ -135,7 +146,10 @@ mod imp {
             let mut p = lock();
             p.kept = 0;
             p.kept_i8 = 0;
-            (core::mem::take(&mut p.free), core::mem::take(&mut p.free_i8))
+            (
+                core::mem::take(&mut p.free),
+                core::mem::take(&mut p.free_i8),
+            )
         };
         drop(free);
         drop(free_i8);
