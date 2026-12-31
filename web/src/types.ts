@@ -51,6 +51,8 @@ export interface ClientOptions {
   beam?: number;
   /** Longest accepted audio file in seconds (default 3600). */
   maxFileSeconds?: number;
+  /** Largest accepted audio file input in bytes (default 100 MiB). */
+  maxFileBytes?: number;
   /** Cache Storage cache name for pinned model downloads (default otolith-models-v1). */
   cacheName?: string;
   onState?: (state: ClientState) => void;

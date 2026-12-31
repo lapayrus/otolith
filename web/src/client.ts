@@ -1,4 +1,5 @@
 import { decodeAudioFile, DEFAULT_MAX_FILE_SECONDS, formatWords } from "./audio";
+import { assetForLanguage } from "./model-cache";
 import type { EngineEvent, WorkerRequest, WorkerResponse } from "./protocol";
 import type {
   ClientOptions,
@@ -9,6 +10,7 @@ import type {
 } from "./types";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_FILE_BYTES = 104_857_600;
 const MAX_PENDING_MIC_SAMPLES = 16_000 * 15;
 
 interface Pending {
@@ -24,9 +26,11 @@ function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
-async function openMicrophone(onChunk: (samples: Float32Array) => void): Promise<OpenMic> {
+async function openMicrophone(
+  context: AudioContext,
+  onChunk: (samples: Float32Array) => void,
+): Promise<OpenMic> {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  const context = new AudioContext();
   try {
     const workletUrl = new URL("./mic-worklet.js", import.meta.url);
     await context.audioWorklet.addModule(workletUrl.href);
@@ -54,7 +58,6 @@ async function openMicrophone(onChunk: (samples: Float32Array) => void): Promise
     };
   } catch (error) {
     for (const track of stream.getTracks()) track.stop();
-    await context.close().catch(() => {});
     throw error;
   }
 }
@@ -70,6 +73,7 @@ export class OtolithClient {
   private readonly threads: number;
   private readonly idleTimeoutMs: number;
   private readonly maxFileSeconds: number;
+  private readonly maxFileBytes: number;
   private readonly cacheName: string | undefined;
 
   private worker: Worker | null = null;
@@ -98,6 +102,7 @@ export class OtolithClient {
   private transcriptLanguage = "";
   private state: ClientState = "idle";
   private transcribingFile = false;
+  private closeCount = 0;
 
   private inFlight = 0;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -110,6 +115,7 @@ export class OtolithClient {
     this.threads = Math.max(1, Math.min(16, finiteThreads));
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.maxFileSeconds = options.maxFileSeconds ?? DEFAULT_MAX_FILE_SECONDS;
+    this.maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
     this.cacheName = options.cacheName;
   }
 
@@ -120,6 +126,7 @@ export class OtolithClient {
 
   /** Load the model for `language` in the worker (from Cache Storage when cached). */
   async prepare(language: string): Promise<WorkerStats> {
+    const closeToken = this.closeCount;
     if (this.micActive || this.mic) {
       throw new Error("stop the microphone before changing the model");
     }
@@ -142,8 +149,10 @@ export class OtolithClient {
       return stats;
     } catch (error) {
       const err = asError(error);
-      this.emitState("error");
-      this.reportError(err);
+      if (closeToken === this.closeCount) {
+        this.emitState("error");
+        this.reportError(err);
+      }
       throw err;
     } finally {
       this.finishOperation();
@@ -156,10 +165,18 @@ export class OtolithClient {
     if (this.transcribingFile) {
       throw new Error("wait for the file transcription to finish before starting the microphone");
     }
-    if (this.micStopPromise) await this.micStopPromise.catch(() => {});
-    if (this.micActive) throw new Error("microphone is already active");
-    if (this.transcribingFile) {
-      throw new Error("wait for the file transcription to finish before starting the microphone");
+    // Create and resume the AudioContext inside the click gesture, before awaiting getUserMedia.
+    const context = new AudioContext();
+    if (context.state === "suspended") void context.resume().catch(() => {});
+    try {
+      if (this.micStopPromise) await this.micStopPromise.catch(() => {});
+      if (this.micActive) throw new Error("microphone is already active");
+      if (this.transcribingFile) {
+        throw new Error("wait for the file transcription to finish before starting the microphone");
+      }
+    } catch (error) {
+      await context.close().catch(() => {});
+      throw error;
     }
     const generation = ++this.micGeneration;
     this.micActive = true;
@@ -171,7 +188,7 @@ export class OtolithClient {
     this.inFlight++;
     this.clearIdleTimer();
     this.emitState("preparing");
-    const promise = this.runStartMicrophone(generation, language);
+    const promise = this.runStartMicrophone(generation, language, context);
     this.micStartPromise = promise;
     try {
       await promise;
@@ -180,7 +197,11 @@ export class OtolithClient {
     }
   }
 
-  private async runStartMicrophone(generation: number, language: string): Promise<void> {
+  private async runStartMicrophone(
+    generation: number,
+    language: string,
+    context: AudioContext,
+  ): Promise<void> {
     let ownedMic: OpenMic | null = null;
     const stopOwned = async () => {
       if (!ownedMic) return;
@@ -189,9 +210,10 @@ export class OtolithClient {
       await mic.stop().catch(() => {});
       if (this.mic === mic) this.mic = null;
     };
+    const closeContext = () => context.close().catch(() => {});
     try {
-      // Open the microphone before awaiting the model so the AudioContext keeps the user gesture.
-      const mic = await openMicrophone((samples) => this.onMicChunk(samples));
+      // Open the microphone after the AudioContext was created in the user gesture.
+      const mic = await openMicrophone(context, (samples) => this.onMicChunk(samples));
       ownedMic = mic;
       if (generation !== this.micGeneration) {
         await stopOwned();
@@ -225,14 +247,16 @@ export class OtolithClient {
       this.emitState("listening");
     } catch (error) {
       if (generation !== this.micGeneration) {
-        await stopOwned();
+        if (ownedMic) await stopOwned();
+        else await closeContext();
         return;
       }
       this.micActive = false;
       this.micReady = false;
       this.pendingMicChunks = [];
       this.pendingMicSamples = 0;
-      await stopOwned();
+      if (ownedMic) await stopOwned();
+      else await closeContext();
       const err = asError(error);
       this.emitState("error");
       this.reportError(err);
@@ -283,6 +307,7 @@ export class OtolithClient {
         } catch (error) {
           if (generation === this.micGeneration && this.state !== "error") {
             const err = asError(error);
+            if (this.worker && this.workerReady) this.terminateWorker(err);
             this.emitState("error");
             this.reportError(err);
           }
@@ -312,6 +337,7 @@ export class OtolithClient {
   /** Decode a file at 16 kHz mono and transcribe it with the worker's full-context pass. */
   async transcribeFile(file: Blob, language: string): Promise<Transcript> {
     if (this.transcribingFile) throw new Error("a file is already being transcribed");
+    const closeToken = this.closeCount;
     this.transcribingFile = true;
     try {
       if (this.micActive || this.mic || this.micStopPromise) await this.stopMicrophone();
@@ -323,7 +349,7 @@ export class OtolithClient {
         await this.loadWorker(language);
         this.transcriptLanguage = language;
         this.emitState("transcribing");
-        const samples = await decodeAudioFile(file, this.maxFileSeconds);
+        const samples = await decodeAudioFile(file, this.maxFileSeconds, this.maxFileBytes);
         if (!this.worker || !this.workerReady) throw new Error("worker is not ready");
         const id = this.nextId++;
         const done = this.expect<Word[]>(id);
@@ -347,8 +373,10 @@ export class OtolithClient {
         return this.transcript;
       } catch (error) {
         const err = asError(error);
-        this.emitState("error");
-        this.reportError(err);
+        if (closeToken === this.closeCount) {
+          this.emitState("error");
+          this.reportError(err);
+        }
         throw err;
       } finally {
         this.finishOperation();
@@ -375,6 +403,7 @@ export class OtolithClient {
 
   /** Stop capture, terminate the worker and release its wasm memory. */
   async close(): Promise<void> {
+    this.closeCount++;
     this.clearIdleTimer();
     this.micGeneration++;
     const pendingStart = this.micStartPromise;
@@ -392,16 +421,17 @@ export class OtolithClient {
   }
 
   private async loadWorker(language: string): Promise<WorkerStats> {
-    if (this.initPromise && this.initLanguage === language) return this.initPromise;
+    const modelFile = assetForLanguage(language).file;
+    if (this.initPromise && this.initLanguage === modelFile) return this.initPromise;
     if (this.initPromise) await this.initPromise.catch(() => {});
-    if (this.worker && this.workerLanguage === language && this.workerReady) {
+    if (this.worker && this.workerLanguage === modelFile && this.workerReady) {
       return this.workerStats!;
     }
     if (this.worker) this.terminateWorker();
 
     const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
     this.worker = worker;
-    this.workerLanguage = language;
+    this.workerLanguage = modelFile;
     this.workerReady = false;
     worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
       if (this.worker === worker) this.onWorkerMessage(event.data);
@@ -454,7 +484,7 @@ export class OtolithClient {
         }
       });
     this.initPromise = promise;
-    this.initLanguage = language;
+    this.initLanguage = modelFile;
     return promise;
   }
 

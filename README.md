@@ -82,7 +82,7 @@ const { text } = await client.transcribeFile(file, "en");
 // or: await client.startMicrophone("en"); const transcript = await client.stopMicrophone();
 ```
 
-`<otolith-transcriber language="en"></otolith-transcriber>` provides accessible, unstyled language, file and microphone controls with live partial text. Microphone and file audio are resampled to mono 16 kHz; relaxed SIMD is used in the worker when the browser supports it, falling back to SIMD128. Files decode at 16 kHz directly and are limited to `maxFileSeconds` (default 3600), checked from media metadata before decoding when available.
+`<otolith-transcriber language="en"></otolith-transcriber>` provides accessible, unstyled language, file and microphone controls with live partial text. Microphone and file audio are resampled to mono 16 kHz; relaxed SIMD is used in the worker when the browser supports it, falling back to SIMD128. Files decode at 16 kHz directly and are limited to `maxFileSeconds` (default 3600, checked from media metadata before decoding when available) and `maxFileBytes` (default 100 MiB), checked before reading the file.
 
 Threads are opt-in (`threads` option or attribute): they need the threaded wasm build (`npm run build:threads`, which uses nightly Rust with `rust-src`) and a cross-origin isolated page (`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers). Keep those headers opt-in because they can break embeds.
 
@@ -118,7 +118,7 @@ RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --tar
 cd web && npm ci && npm run typecheck && npm test
 ```
 
-`npm test` in `web/` builds the wasm variants and bundles the package, then runs Node unit tests and Chrome browser tests against the pinned models (fetch `en-ru-uk.tzf.gz`, `silero_vad.onnx.gz` and `tinypar.tpar.gz` first). Install nightly with `rustup toolchain install nightly --component rust-src` and run `npm run build:threads` before the tests to also build and test the opt-in threaded wasm modules.
+`npm test` in `web/` builds the wasm variants and bundles the package, then runs Node unit tests and Chrome browser tests against the pinned models (fetch `en-ru-uk.tzf.gz`, `ar.tzf.gz`, `silero_vad.onnx.gz` and `tinypar.tpar.gz` first). Install nightly with `rustup toolchain install nightly --component rust-src` and run `npm run build:threads` before the tests to also build and test the opt-in threaded wasm modules.
 
 Models are not committed. Fetch pinned, SHA-256-checked models into a cache directory:
 

@@ -2,6 +2,7 @@ import type { Word } from "./types";
 
 export const SAMPLE_RATE = 16_000;
 export const DEFAULT_MAX_FILE_SECONDS = 3600;
+export const DEFAULT_MAX_FILE_BYTES = 104_857_600;
 
 /** Join words into text, keeping joined scripts (Chinese, Khmer) without spaces and paragraph newlines. */
 export function formatWords(words: Word[]): string {
@@ -42,7 +43,11 @@ function probeDuration(file: Blob): Promise<number | null> {
 export async function decodeAudioFile(
   file: Blob,
   maxSeconds = DEFAULT_MAX_FILE_SECONDS,
+  maxBytes = DEFAULT_MAX_FILE_BYTES,
 ): Promise<Float32Array> {
+  if (file.size > maxBytes) {
+    throw new Error(`audio file is ${file.size} bytes, larger than the ${maxBytes} byte limit`);
+  }
   const probed = await probeDuration(file);
   if (probed !== null && probed > maxSeconds) {
     throw new Error(
