@@ -1203,6 +1203,19 @@ test("closing during a file transcription load ends idle without reporting an er
     page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
     await page.goto(`${baseUrl}/`);
     const result = await page.evaluate(async () => {
+      const OriginalWorker = globalThis.Worker;
+      let workers = 0;
+      let terminated = 0;
+      globalThis.Worker = class extends OriginalWorker {
+        constructor(...args: ConstructorParameters<typeof Worker>) {
+          super(...args);
+          workers++;
+        }
+        terminate() {
+          terminated++;
+          super.terminate();
+        }
+      };
       const { OtolithClient } = await import("/index.js");
       const states: string[] = [];
       const errors: string[] = [];
@@ -1219,11 +1232,13 @@ test("closing during a file transcription load ends idle without reporting an er
       await new Promise((resolve) => setTimeout(resolve, 80));
       await client.close();
       const message = await file;
-      return { states, errors, message };
+      return { states, errors, message, workers, terminated };
     });
     assert.deepEqual(result.states, ["preparing", "idle"]);
     assert.deepEqual(result.errors, []);
     assert.match(result.message, /client closed/);
+    assert.equal(result.workers, 1);
+    assert.equal(result.terminated, 1);
   } finally {
     await context.close();
   }
