@@ -295,7 +295,12 @@ export class OtolithClient {
         this.pendingMicChunks = [];
         this.pendingMicSamples = 0;
         this.micSessionId = null;
-        if (this.inFlight === 0 && this.state !== "error") {
+        if (
+          this.inFlight === 0 &&
+          this.state !== "error" &&
+          this.state !== "ready" &&
+          this.state !== "idle"
+        ) {
           this.emitState(this.worker && this.workerReady ? "ready" : "idle");
         }
         this.scheduleIdle();
@@ -332,7 +337,12 @@ export class OtolithClient {
           } satisfies WorkerRequest,
           [samples.buffer],
         );
-        await done;
+        try {
+          await done;
+        } catch (error) {
+          if (this.worker && this.workerReady) this.terminateWorker(asError(error));
+          throw error;
+        }
         this.emitState("ready");
         return this.transcript;
       } catch (error) {
@@ -652,6 +662,9 @@ export class OtolithClient {
 
   private finishOperation(): void {
     this.inFlight = Math.max(0, this.inFlight - 1);
+    if (this.inFlight === 0 && !this.micActive && this.state === "preparing") {
+      this.emitState(this.worker && this.workerReady ? "ready" : "idle");
+    }
     this.scheduleIdle();
   }
 

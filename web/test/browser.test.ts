@@ -405,6 +405,62 @@ test("a failing threaded helper rejects instead of hanging", async (t: TestConte
   }
 });
 
+test("a failed threaded file transcription lets a retry succeed with a fresh worker", async (t: TestContext) => {
+  const threaded = ["otolith-mt.wasm", "otolith-mt-relaxed.wasm"].every((name) =>
+    fs.existsSync(path.join(dist, name)),
+  );
+  if (!threaded) {
+    t.skip("threaded wasm not built; run npm run build:threads");
+    return;
+  }
+  const { context } = await newContext();
+  try {
+    let workerRequests = 0;
+    await context.route("**/worker.js", async (route) => {
+      workerRequests++;
+      if (workerRequests > 1) {
+        await route.continue();
+        return;
+      }
+      const source = fs
+        .readFileSync(path.join(dist, "worker.js"), "utf8")
+        .replace('"./wasm-helper.js"', '"./wasm-helper-fail.js"');
+      assert.match(source, /wasm-helper-fail/);
+      await route.fulfill({
+        status: 200,
+        headers: {
+          "content-type": "text/javascript",
+          "cross-origin-resource-policy": "same-origin",
+          "cross-origin-opener-policy": "same-origin",
+          "cross-origin-embedder-policy": "require-corp",
+        },
+        body: source,
+      });
+    });
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const client = new OtolithClient({ threads: 2, idleTimeoutMs: 0 });
+      const blob = await (await fetch("/fixture.wav")).blob();
+      let firstError = "";
+      try {
+        await client.transcribeFile(blob, "en");
+      } catch (error) {
+        firstError = error instanceof Error ? error.message : String(error);
+      }
+      const retry = await client.transcribeFile(blob, "en");
+      await client.close();
+      return { firstError, text: retry.text };
+    });
+    assert.match(result.firstError, /threaded wasm helper failed|helper boom/);
+    assert.match(result.text, /local beer/i);
+  } finally {
+    await context.close();
+  }
+});
+
 test("a helper failure during live microphone stops capture and reports once", async (t: TestContext) => {
   const threaded = ["otolith-mt.wasm", "otolith-mt-relaxed.wasm"].every((name) =>
     fs.existsSync(path.join(dist, name)),
@@ -821,6 +877,7 @@ test("stopping during microphone startup closes the stream without listening", a
     assert.ok(result.tracks.length > 0);
     assert.ok(result.tracks.every((state) => state === "ended"), result.tracks.join(","));
     assert.equal(result.states.includes("listening"), false, result.states.join(","));
+    assert.match(result.states[result.states.length - 1] ?? "", /^(ready|idle)$/);
   } finally {
     await context.close();
   }
