@@ -103,6 +103,7 @@ export class OtolithClient {
   private tailWords: Word[] = [];
   private transcriptLanguage = "";
   private lastLanguage = "";
+  private lastReportedError: Error | null = null;
   private state: ClientState = "idle";
   private transcribingFile = false;
   private closeCount = 0;
@@ -156,7 +157,8 @@ export class OtolithClient {
       return stats;
     } catch (error) {
       const err = asError(error);
-      if (closeToken === this.closeCount) {
+      if (closeToken === this.closeCount && this.lastReportedError !== err) {
+        this.lastReportedError = err;
         this.emitState("error");
         this.reportError(err);
       }
@@ -380,7 +382,9 @@ export class OtolithClient {
         await this.loadWorker(language, closeToken);
         if (closeToken !== this.closeCount) throw new Error("client closed");
         this.emitState("transcribing");
+        if (closeToken !== this.closeCount) throw new Error("client closed");
         const samples = await decodeAudioFile(file, this.maxFileSeconds, this.maxFileBytes);
+        if (closeToken !== this.closeCount) throw new Error("client closed");
         if (!this.worker || !this.workerReady) throw new Error("worker is not ready");
         const id = this.nextId++;
         const done = this.expect<Word[]>(id);
@@ -457,18 +461,22 @@ export class OtolithClient {
 
   private async loadWorker(language: string, closeToken: number): Promise<WorkerStats> {
     const modelFile = assetForLanguage(language).file;
-    if (this.initPromise && this.initLanguage === modelFile) {
-      const stats = await this.initPromise;
+    for (;;) {
       if (closeToken !== this.closeCount) throw new Error("client closed");
-      return stats.language === language ? stats : { ...stats, language };
-    }
-    if (this.initPromise) await this.initPromise.catch(() => {});
-    if (closeToken !== this.closeCount) throw new Error("client closed");
-    if (this.worker && this.workerLanguage === modelFile && this.workerReady) {
-      const stats = this.workerStats!;
-      return stats.language === language ? stats : { ...stats, language };
-    }
-    if (this.worker) this.terminateWorker();
+      if (this.initPromise) {
+        if (this.initLanguage === modelFile) {
+          const stats = await this.initPromise;
+          if (closeToken !== this.closeCount) throw new Error("client closed");
+          return stats.language === language ? stats : { ...stats, language };
+        }
+        await this.initPromise.catch(() => {});
+        continue;
+      }
+      if (this.worker && this.workerLanguage === modelFile && this.workerReady) {
+        const stats = this.workerStats!;
+        return stats.language === language ? stats : { ...stats, language };
+      }
+      if (this.worker) this.terminateWorker();
 
     const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
     this.worker = worker;
@@ -527,6 +535,7 @@ export class OtolithClient {
     this.initPromise = promise;
     this.initLanguage = modelFile;
     return promise;
+    }
   }
 
   private onWorkerMessage(message: WorkerResponse): void {
@@ -762,6 +771,7 @@ export class OtolithClient {
 
   private emitState(state: ClientState): void {
     this.state = state;
+    if (state !== "error") this.lastReportedError = null;
     this.options.onState?.(state);
   }
 

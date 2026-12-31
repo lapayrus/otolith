@@ -1583,23 +1583,155 @@ test("concurrent prepares stay preparing until the last model is ready", async (
     const result = await page.evaluate(async () => {
       const { OtolithClient } = await import("/index.js");
       const states: string[] = [];
+      const errors: string[] = [];
       const client = new OtolithClient({
         idleTimeoutMs: 0,
         onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
       });
       try {
         const first = client.prepare("ar");
         await new Promise((resolve) => setTimeout(resolve, 50));
         const second = client.prepare("en");
-        const [, secondStats] = await Promise.all([first, second]);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const third = client.prepare("ru");
+        const stats = await Promise.all([first, second, third]);
         const statesBeforeClose = states.slice();
-        return { statesBeforeClose, language: secondStats.language };
+        return {
+          statesBeforeClose,
+          languages: stats.map((item) => item.language),
+          errors,
+        };
       } finally {
         await client.close();
       }
     });
-    assert.deepEqual(result.statesBeforeClose, ["preparing", "preparing", "ready"]);
-    assert.equal(result.language, "en");
+    assert.deepEqual(result.statesBeforeClose, [
+      "preparing",
+      "preparing",
+      "preparing",
+      "ready",
+    ]);
+    assert.deepEqual(result.languages, ["ar", "en", "ru"]);
+    assert.deepEqual(result.errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("closing during file decoding rejects with client closed", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: { type: string; id?: number; language?: string }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const originalDecode = OfflineAudioContext.prototype.decodeAudioData;
+      let decodeStarted = false;
+      OfflineAudioContext.prototype.decodeAudioData = function (...args) {
+        decodeStarted = true;
+        return new Promise((resolve, reject) =>
+          setTimeout(() => {
+            originalDecode.apply(this, args).then(resolve, reject);
+          }, 200),
+        );
+      };
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
+      });
+      try {
+        await client.prepare("en");
+        states.length = 0;
+        const blob = await (await fetch("/fixture.wav")).blob();
+        const file = client.transcribeFile(blob, "en").then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        for (let i = 0; i < 100 && !states.includes("transcribing"); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        await client.close();
+        const message = await file;
+        return { message, states, errors, decodeStarted };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.equal(result.decodeStarted, true);
+    assert.equal(result.message, "client closed");
+    assert.deepEqual(result.states, ["preparing", "transcribing", "idle"]);
+    assert.deepEqual(result.errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("two concurrent prepares of the same failing model report one error", async (t: TestContext) => {
+  const { context } = await newContext({ failFirstModelMs: 200 });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
+      });
+      try {
+        const first = client.prepare("en").then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        const second = client.prepare("en").then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        const results = await Promise.all([first, second]);
+        const statesBeforeClose = states.slice();
+        return { results, statesBeforeClose, errors };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.deepEqual(result.results[0], result.results[1]);
+    assert.match(result.results[0] ?? "", /HTTP 500/);
+    assert.deepEqual(result.statesBeforeClose, ["preparing", "preparing", "error"]);
+    assert.equal(result.errors.length, 1, JSON.stringify(result.errors));
+    assert.equal(result.errors[0], result.results[0]);
   } finally {
     await context.close();
   }
