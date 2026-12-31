@@ -306,6 +306,10 @@ fn builtin_catalog_maps_languages_and_pinned_metadata() {
         catalog.asset_for_language("zh-Hans").unwrap().file,
         "zh.tzf"
     );
+    let en_fa = catalog.asset("en-fa.tzf").unwrap();
+    assert!(en_fa.supports_language("en"));
+    assert!(en_fa.supports_language("FA"));
+    assert!(!en_fa.supports_language("ru"));
     assert_eq!(
         catalog.asset_for_language("zh_hans").unwrap().file,
         "zh.tzf"

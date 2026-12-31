@@ -190,7 +190,7 @@ fn transcribe(args: TranscribeArgs, model_options: &ModelOptions) -> Result<(), 
         (Some(code), Some(name)) => {
             let by_language = manager.catalog().asset_for_language(code)?;
             let by_model = manager.catalog().asset(name)?;
-            if by_language.file != by_model.file {
+            if by_language.file != by_model.file && !by_model.supports_language(code) {
                 return Err(CliError::new(
                     EXIT_LANGUAGE,
                     format!("language {code:?} is not covered by model {name:?}"),
