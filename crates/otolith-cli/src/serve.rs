@@ -361,15 +361,18 @@ mod unix {
             let _ = fs::remove_file(path);
             CliError::io(&format!("inspect bound socket {}", path.display()), error)
         })?;
+        let dev = metadata.dev();
+        let ino = metadata.ino();
+        fs::set_permissions(path, Permissions::from_mode(0o600)).map_err(|error| {
+            let _ = fs::remove_file(path);
+            CliError::io(&format!("set socket permissions {}", path.display()), error)
+        })?;
         let guard = SocketGuard {
             path: path.to_path_buf(),
             lock_path,
-            dev: metadata.dev(),
-            ino: metadata.ino(),
+            dev,
+            ino,
         };
-        fs::set_permissions(path, Permissions::from_mode(0o600)).map_err(|error| {
-            CliError::io(&format!("set socket permissions {}", path.display()), error)
-        })?;
         let _ = lock.unlock();
         Ok((listener, guard))
     }
