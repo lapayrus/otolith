@@ -227,18 +227,20 @@ export class OtolithClient {
   /** Stop the microphone and return the final transcript. */
   async stopMicrophone(): Promise<Transcript> {
     if (!this.micActive && !this.mic) return this.transcript;
+    const generation = ++this.micGeneration;
     const pendingStart = this.micStartPromise;
-    this.micGeneration++;
+    const mic = this.mic;
+    this.mic = null;
     this.micActive = false;
     this.micReady = false;
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
-    const mic = this.mic;
-    this.mic = null;
     try {
       if (mic) await mic.stop();
+      if (generation !== this.micGeneration) return this.transcript;
       // If the microphone had not opened yet, wait for startup to unwind and close it.
       if (!mic && pendingStart) await pendingStart.catch(() => {});
+      if (generation !== this.micGeneration) return this.transcript;
       if (this.worker && this.workerReady) {
         const id = this.nextId++;
         const finished = this.expect<boolean>(id);
@@ -246,7 +248,7 @@ export class OtolithClient {
         try {
           await finished;
         } catch (error) {
-          if (this.state !== "error") {
+          if (generation === this.micGeneration && this.state !== "error") {
             const err = asError(error);
             this.emitState("error");
             this.reportError(err);
@@ -254,14 +256,16 @@ export class OtolithClient {
         }
       }
     } finally {
-      this.micActive = false;
-      this.micReady = false;
-      this.pendingMicChunks = [];
-      this.pendingMicSamples = 0;
-      if (this.state !== "error") {
-        this.emitState(this.worker && this.workerReady ? "ready" : "idle");
+      if (generation === this.micGeneration) {
+        this.micActive = false;
+        this.micReady = false;
+        this.pendingMicChunks = [];
+        this.pendingMicSamples = 0;
+        if (this.state !== "error") {
+          this.emitState(this.worker && this.workerReady ? "ready" : "idle");
+        }
+        this.scheduleIdle();
       }
-      this.scheduleIdle();
     }
     return this.transcript;
   }
@@ -293,11 +297,7 @@ export class OtolithClient {
         } satisfies WorkerRequest,
         [samples.buffer],
       );
-      const words = await done;
-      this.finalWords = words.slice();
-      this.openWords = [];
-      this.tailWords = [];
-      this.emitTranscript();
+      await done;
       this.emitState("ready");
       return this.transcript;
     } catch (error) {
@@ -314,10 +314,16 @@ export class OtolithClient {
   /** Ask the worker for its build, thread count and current linear memory size. */
   async getStats(): Promise<WorkerStats> {
     if (!this.worker || !this.workerReady) throw new Error("worker is not running");
-    const id = this.nextId++;
-    const response = this.expect<WorkerStats>(id);
-    this.worker.postMessage({ type: "stats", id } satisfies WorkerRequest);
-    return response;
+    this.inFlight++;
+    this.clearIdleTimer();
+    try {
+      const id = this.nextId++;
+      const response = this.expect<WorkerStats>(id);
+      this.worker.postMessage({ type: "stats", id } satisfies WorkerRequest);
+      return await response;
+    } finally {
+      this.finishOperation();
+    }
   }
 
   /** Stop capture, terminate the worker and release its wasm memory. */

@@ -526,6 +526,87 @@ test("prepare rejects while a file transcription is active", async (t: TestConte
   }
 });
 
+test("stop followed immediately by start keeps the new microphone live", async (t: TestContext) => {
+  const { context } = await newContext({ trackMicrophones: true });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+      });
+      try {
+        await client.startMicrophone("en");
+        const stop = client.stopMicrophone();
+        const start = client.startMicrophone("en");
+        await Promise.all([stop, start]);
+        const lastState = states[states.length - 1];
+        const trackStates = globalThis.__micStreams.map((stream) =>
+          stream.getTracks().map((track) => track.readyState).join(","),
+        );
+        for (let i = 0; i < 600 && !/beer/i.test(client.transcript.text); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        const text = client.transcript.text;
+        return { lastState, trackStates, text };
+      } finally {
+        await client.stopMicrophone();
+        await client.close();
+      }
+    });
+    assert.ok(result.trackStates.length >= 2, JSON.stringify(result.trackStates));
+    assert.equal(result.trackStates[0], "ended");
+    assert.equal(result.trackStates[result.trackStates.length - 1], "live");
+    assert.equal(result.lastState, "listening");
+    assert.match(result.text, /beer/i);
+  } finally {
+    await context.close();
+  }
+});
+
+test("getStats near the idle timeout does not kill the worker", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const OriginalWorker = globalThis.Worker;
+      globalThis.Worker = class extends OriginalWorker {
+        set onmessage(handler) {
+          super.onmessage = (event) => {
+            if (event.data && event.data.type === "stats") {
+              setTimeout(() => handler?.call(this, event), 150);
+            } else {
+              handler?.call(this, event);
+            }
+          };
+        }
+      };
+      const client = new OtolithClient({ idleTimeoutMs: 60 });
+      try {
+        await client.prepare("en");
+        const stats = await client.getStats();
+        return { language: stats.language, threads: stats.threads, error: "" };
+      } catch (error) {
+        return { language: "", threads: 0, error: error instanceof Error ? error.message : String(error) };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.equal(result.error, "");
+    assert.equal(result.language, "en");
+    assert.equal(result.threads, 1);
+  } finally {
+    await context.close();
+  }
+});
+
 test("stopping during microphone startup closes the stream without listening", async (t: TestContext) => {
   const { context } = await newContext({ delayModelMs: 800, trackMicrophones: true });
   try {
