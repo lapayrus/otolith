@@ -86,6 +86,7 @@ function nowSeconds(): number {
 
 function parallelFor(n: number, task: number, ctx: number): void {
   if (!ctl || !runTask) throw new Error("parallel_for called without helpers");
+  if (Atomics.load(ctl, 6) !== 0) throw new Error("threaded wasm helper failed");
   ctl[1] = n;
   ctl[4] = task;
   ctl[5] = ctx;
@@ -93,14 +94,24 @@ function parallelFor(n: number, task: number, ctx: number): void {
   Atomics.store(ctl, 3, 0);
   Atomics.add(ctl, 0, 1);
   Atomics.notify(ctl, 0);
+  let failure: unknown = null;
   for (;;) {
     const i = Atomics.add(ctl, 2, 1);
     if (i >= n) break;
-    runTask(task, ctx, i);
+    try {
+      runTask(task, ctx, i);
+    } catch (error) {
+      failure = error;
+      Atomics.store(ctl, 6, 1);
+      break;
+    }
+    if (Atomics.load(ctl, 6) !== 0) break;
   }
   for (let k = 0, done = 0; (done = Atomics.load(ctl, 3)) < helperCount; k++) {
     if (k > SPIN) Atomics.wait(ctl, 3, done, 1);
   }
+  if (failure) throw failure instanceof Error ? failure : new Error("threaded wasm task failed");
+  if (Atomics.load(ctl, 6) !== 0) throw new Error("threaded wasm helper failed");
 }
 
 function readCString(ptr: number): string {

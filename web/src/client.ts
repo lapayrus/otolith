@@ -1,4 +1,4 @@
-import { decodeAudioFile, formatWords } from "./audio";
+import { decodeAudioFile, DEFAULT_MAX_FILE_SECONDS, formatWords } from "./audio";
 import type { EngineEvent, WorkerRequest, WorkerResponse } from "./protocol";
 import type {
   ClientOptions,
@@ -69,6 +69,7 @@ export class OtolithClient {
   private readonly beam: number;
   private readonly threads: number;
   private readonly idleTimeoutMs: number;
+  private readonly maxFileSeconds: number;
   private readonly cacheName: string | undefined;
 
   private worker: Worker | null = null;
@@ -103,6 +104,7 @@ export class OtolithClient {
     this.beam = options.beam ?? 1;
     this.threads = Math.max(1, Math.trunc(options.threads ?? 1));
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.maxFileSeconds = options.maxFileSeconds ?? DEFAULT_MAX_FILE_SECONDS;
     this.cacheName = options.cacheName;
   }
 
@@ -155,17 +157,26 @@ export class OtolithClient {
   }
 
   private async runStartMicrophone(generation: number, language: string): Promise<void> {
+    let ownedMic: OpenMic | null = null;
+    const stopOwned = async () => {
+      if (!ownedMic) return;
+      const mic = ownedMic;
+      ownedMic = null;
+      await mic.stop().catch(() => {});
+      if (this.mic === mic) this.mic = null;
+    };
     try {
       // Open the microphone before awaiting the model so the AudioContext keeps the user gesture.
       const mic = await openMicrophone((samples) => this.onMicChunk(samples));
+      ownedMic = mic;
       if (generation !== this.micGeneration) {
-        await mic.stop();
+        await stopOwned();
         return;
       }
       this.mic = mic;
       await this.loadWorker(language);
       if (generation !== this.micGeneration) {
-        await mic.stop();
+        await stopOwned();
         return;
       }
       const id = this.nextId++;
@@ -178,7 +189,7 @@ export class OtolithClient {
       } satisfies WorkerRequest);
       await started;
       if (generation !== this.micGeneration) {
-        await mic.stop();
+        await stopOwned();
         return;
       }
       this.micReady = true;
@@ -189,19 +200,14 @@ export class OtolithClient {
       this.emitState("listening");
     } catch (error) {
       if (generation !== this.micGeneration) {
-        const mic = this.mic;
-        this.mic = null;
-        if (mic) await mic.stop().catch(() => {});
+        await stopOwned();
         return;
       }
       this.micActive = false;
       this.micReady = false;
       this.pendingMicChunks = [];
       this.pendingMicSamples = 0;
-      if (this.mic) {
-        await this.mic.stop();
-        this.mic = null;
-      }
+      await stopOwned();
       const err = asError(error);
       this.emitState("error");
       this.reportError(err);
@@ -254,7 +260,7 @@ export class OtolithClient {
       await this.loadWorker(language);
       this.transcriptLanguage = language;
       this.emitState("transcribing");
-      const samples = await decodeAudioFile(file);
+      const samples = await decodeAudioFile(file, this.maxFileSeconds);
       if (!this.worker || !this.workerReady) throw new Error("worker is not ready");
       const id = this.nextId++;
       const done = this.expect<Word[]>(id);
@@ -301,13 +307,13 @@ export class OtolithClient {
     const pendingStart = this.micStartPromise;
     const mic = this.mic;
     this.mic = null;
-    if (mic) await mic.stop();
-    if (!mic && pendingStart) await pendingStart.catch(() => {});
     this.micActive = false;
     this.micReady = false;
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
     this.terminateWorker(new Error("client closed"));
+    if (mic) await mic.stop();
+    if (!mic && pendingStart) await pendingStart.catch(() => {});
     if (this.state !== "idle") this.emitState("idle");
   }
 

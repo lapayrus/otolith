@@ -25,6 +25,7 @@ const mime: Record<string, string> = {
 let server: http.Server;
 let baseUrl = "";
 let browser: Browser;
+let failingHelperSource = "";
 
 function requireModel(name: string): string {
   const file = path.join(modelDir, name);
@@ -38,6 +39,7 @@ function requireModel(name: string): string {
 
 interface ContextOptions {
   delayModelMs?: number;
+  failFirstModelMs?: number;
   trackMicrophones?: boolean;
 }
 
@@ -60,6 +62,7 @@ async function newContext(
     });
   }
   const requests: string[] = [];
+  let failedModel = false;
   await context.route("https://huggingface.co/**", async (route) => {
     const url = route.request().url();
     requests.push(url);
@@ -71,6 +74,12 @@ async function newContext(
     }
     if (options.delayModelMs && name.endsWith(".tzf.gz")) {
       await new Promise((resolve) => setTimeout(resolve, options.delayModelMs));
+    }
+    if (options.failFirstModelMs && name.endsWith(".tzf.gz") && !failedModel) {
+      failedModel = true;
+      await new Promise((resolve) => setTimeout(resolve, options.failFirstModelMs));
+      await route.fulfill({ status: 500 });
+      return;
     }
     await route.fulfill({
       status: 200,
@@ -97,6 +106,10 @@ async function waitForTranscript(page: Page, pattern: RegExp, timeout = 60_000):
 }
 
 before(async () => {
+  failingHelperSource = fs
+    .readFileSync(path.join(dist, "wasm-helper.js"), "utf8")
+    .replace("runTask(task, ctx, i);", 'throw new Error("helper boom");');
+  assert.match(failingHelperSource, /helper boom/);
   requireModel(assetForLanguage("en").gzip);
   requireModel(assetForFile("silero_vad.onnx").gzip);
   requireModel(assetForFile("tinypar.tpar").gzip);
@@ -106,6 +119,15 @@ before(async () => {
     if (url.pathname === "/fixture.wav") {
       response.writeHead(200, { "content-type": "audio/wav" });
       fs.createReadStream(fixture).pipe(response);
+      return;
+    }
+    if (url.pathname === "/wasm-helper-fail.js") {
+      response.writeHead(200, {
+        "content-type": "text/javascript; charset=utf-8",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-embedder-policy": "require-corp",
+      });
+      response.end(failingHelperSource);
       return;
     }
     const pathname = url.pathname === "/" ? "/index.html" : url.pathname;
@@ -235,7 +257,15 @@ test("accessible unstyled file transcription caches models and closes idle worke
       await client.prepare("en");
       const second = await client.getStats();
       await client.close();
-      return { states, progress, first, second, closedError };
+      const { decodeAudioFile } = await import("/index.js");
+      const blob = await (await fetch("/fixture.wav")).blob();
+      let longError = "";
+      try {
+        await decodeAudioFile(blob, 1);
+      } catch (error) {
+        longError = error instanceof Error ? error.message : String(error);
+      }
+      return { states, progress, first, second, closedError, longError };
     });
 
     assert.deepEqual(result.states, [
@@ -246,6 +276,7 @@ test("accessible unstyled file transcription caches models and closes idle worke
       "ready",
       "idle",
     ]);
+    assert.match(result.longError, /longer than the 1 second limit/);
     assert.equal(result.closedError, "worker is not running");
     assert.equal(result.first.language, "en");
     assert.equal(result.first.threads, 1);
@@ -320,6 +351,56 @@ test("opt-in threads need cross-origin isolation and run when enabled", async (t
   }
 });
 
+test("a failing threaded helper rejects instead of hanging", async (t: TestContext) => {
+  const threaded = ["otolith-mt.wasm", "otolith-mt-relaxed.wasm"].every((name) =>
+    fs.existsSync(path.join(dist, name)),
+  );
+  if (!threaded) {
+    t.skip("threaded wasm not built; run npm run build:threads");
+    return;
+  }
+  const { context } = await newContext();
+  try {
+    await context.route("**/worker.js", async (route) => {
+      const source = fs
+        .readFileSync(path.join(dist, "worker.js"), "utf8")
+        .replace('"./wasm-helper.js"', '"./wasm-helper-fail.js"');
+      assert.match(source, /wasm-helper-fail/);
+      await route.fulfill({
+        status: 200,
+        headers: {
+          "content-type": "text/javascript",
+          "cross-origin-resource-policy": "same-origin",
+          "cross-origin-opener-policy": "same-origin",
+          "cross-origin-embedder-policy": "require-corp",
+        },
+        body: source,
+      });
+    });
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const client = new OtolithClient({ threads: 2, idleTimeoutMs: 0 });
+      let message = "";
+      try {
+        await client.prepare("en");
+        const blob = await (await fetch("/fixture.wav")).blob();
+        await client.transcribeFile(blob, "en");
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+      } finally {
+        await client.close();
+      }
+      return { message };
+    });
+    assert.match(result.message, /threaded wasm helper failed|helper boom/);
+  } finally {
+    await context.close();
+  }
+});
+
 test("stopping during microphone startup closes the stream without listening", async (t: TestContext) => {
   const { context } = await newContext({ delayModelMs: 800, trackMicrophones: true });
   try {
@@ -349,6 +430,70 @@ test("stopping during microphone startup closes the stream without listening", a
     assert.ok(result.tracks.length > 0);
     assert.ok(result.tracks.every((state) => state === "ended"), result.tracks.join(","));
     assert.equal(result.states.includes("listening"), false, result.states.join(","));
+  } finally {
+    await context.close();
+  }
+});
+
+test("an old startup failure does not stop a newer microphone", async (t: TestContext) => {
+  const { context } = await newContext({ trackMicrophones: true, failFirstModelMs: 800 });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+      });
+      const first = client.startMicrophone("en");
+      for (let i = 0; i < 100 && globalThis.__micStreams.length === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await client.stopMicrophone();
+      const second = client.startMicrophone("ru");
+      await second;
+      const trackStates = globalThis.__micStreams.map((stream) =>
+        stream.getTracks().map((track) => track.readyState).join(","),
+      );
+      await client.close();
+      await first.catch(() => {});
+      return { states, trackStates };
+    });
+    assert.ok(result.trackStates.length >= 2, JSON.stringify(result.trackStates));
+    assert.equal(result.trackStates[0], "ended");
+    assert.equal(result.trackStates[result.trackStates.length - 1], "live");
+    assert.equal(result.states.includes("listening"), true, result.states.join(","));
+  } finally {
+    await context.close();
+  }
+});
+
+test("close after stopping during a download does not wait for the fetch", async (t: TestContext) => {
+  const { context } = await newContext({ delayModelMs: 1000, trackMicrophones: true });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const client = new OtolithClient({ idleTimeoutMs: 0 });
+      const start = client.startMicrophone("en");
+      for (let i = 0; i < 100 && globalThis.__micStreams.length === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await client.stopMicrophone();
+      const before = performance.now();
+      await client.close();
+      const elapsed = performance.now() - before;
+      await start.catch(() => {});
+      return { elapsed };
+    });
+    assert.ok(result.elapsed < 500, `close took ${result.elapsed} ms`);
   } finally {
     await context.close();
   }

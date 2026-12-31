@@ -49,6 +49,8 @@ export interface ClientOptions {
   threads?: number;
   /** Beam width for full-context passes (1 is greedy and fastest; default 1). */
   beam?: number;
+  /** Longest accepted audio file in seconds (default 3600). */
+  maxFileSeconds?: number;
   /** Cache Storage cache name for pinned model downloads (default otolith-models-v1). */
   cacheName?: string;
   onState?: (state: ClientState) => void;

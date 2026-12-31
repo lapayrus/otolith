@@ -45,10 +45,18 @@ scope.onmessage = (ev: MessageEvent<HelperInit>) => {
     const n = ctl[1]!;
     const task = ctl[4]!;
     const ctx = ctl[5]!;
-    for (;;) {
-      const i = Atomics.add(ctl, 2, 1);
-      if (i >= n) break;
-      runTask(task, ctx, i);
+    if (Atomics.load(ctl, 6) === 0) {
+      for (;;) {
+        const i = Atomics.add(ctl, 2, 1);
+        if (i >= n) break;
+        try {
+          runTask(task, ctx, i);
+        } catch {
+          Atomics.store(ctl, 6, 1);
+          break;
+        }
+        if (Atomics.load(ctl, 6) !== 0) break;
+      }
     }
     Atomics.add(ctl, 3, 1);
     Atomics.notify(ctl, 3);
