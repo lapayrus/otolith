@@ -911,17 +911,26 @@ test("switching languages in the same model file reuses the worker", async (t: T
       const { OtolithClient } = await import("/index.js");
       const client = new OtolithClient({ idleTimeoutMs: 0 });
       try {
-        await client.prepare("en");
-        await client.prepare("ru");
-        await client.prepare("EN");
-        const stats = await client.getStats();
-        return { workers, threads: stats.threads };
+        const en = await client.prepare("en");
+        const ru = await client.prepare("ru");
+        const en2 = await client.prepare("EN");
+        await client.startMicrophone("ru");
+        const live = await client.getStats();
+        await client.stopMicrophone();
+        return {
+          workers,
+          threads: live.threads,
+          languages: [en.language, ru.language, en2.language],
+          liveLanguage: live.language,
+        };
       } finally {
         await client.close();
       }
     });
     assert.equal(result.workers, 1);
     assert.equal(result.threads, 1);
+    assert.deepEqual(result.languages, ["en", "ru", "EN"]);
+    assert.equal(result.liveLanguage, "ru");
   } finally {
     await context.close();
   }
@@ -983,6 +992,195 @@ test("AudioContext is created before getUserMedia and a constructor failure leak
     assert.match(result.message, /no audio device/);
     assert.equal(result.finalCount, result.streamCount);
     assert.ok(result.tracks.every((state) => state === "ended"));
+  } finally {
+    await context.close();
+  }
+});
+
+test("close cancels queued start and prepare work waiting behind a stop", async (t: TestContext) => {
+  const { context } = await newContext({ trackMicrophones: true });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        static instances = 0;
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        constructor() {
+          FakeWorker.instances++;
+        }
+        postMessage(message: { type: string; id?: number; language?: string; sessionId?: number }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "session-start") {
+            send({ type: "session-started", id: message.id });
+          } else if (message.type === "session-stop") {
+            send({
+              type: "finished",
+              id: message.id,
+              sessionId: message.sessionId,
+              events: [],
+            });
+          } else if (message.type === "stats") {
+            send({
+              type: "stats",
+              id: message.id,
+              language: "en",
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const results: unknown[] = [];
+      for (const mode of ["start", "prepare"]) {
+        FakeWorker.instances = 0;
+        const states: string[] = [];
+        const client = new OtolithClient({
+          idleTimeoutMs: 0,
+          onState: (state) => states.push(state),
+        });
+        try {
+          await client.startMicrophone("en");
+          const stop = client.stopMicrophone();
+          const queued =
+            mode === "start"
+              ? client.startMicrophone("en").then(
+                  () => "ok",
+                  (error) => (error instanceof Error ? error.message : String(error)),
+                )
+              : client.prepare("ru").then(
+                  () => "ok",
+                  (error) => (error instanceof Error ? error.message : String(error)),
+                );
+          await client.close();
+          const queuedResult = await queued;
+          await stop.catch(() => {});
+          const liveTracks = globalThis.__micStreams.flatMap((stream) =>
+            stream.getTracks().filter((track) => track.readyState === "live"),
+          ).length;
+          results.push({
+            mode,
+            queuedResult,
+            liveTracks,
+            instances: FakeWorker.instances,
+            lastState: states[states.length - 1],
+          });
+        } finally {
+          await client.close();
+        }
+      }
+      return results;
+    });
+    for (const item of result as Array<Record<string, unknown>>) {
+      assert.match(String(item.queuedResult), /client closed/);
+      assert.equal(item.liveTracks, 0, JSON.stringify(item));
+      assert.equal(item.instances, 1, JSON.stringify(item));
+      assert.equal(item.lastState, "idle", JSON.stringify(item));
+    }
+  } finally {
+    await context.close();
+  }
+});
+
+test("a second stop cancels a queued microphone start", async (t: TestContext) => {
+  const { context } = await newContext({ trackMicrophones: true });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        static instances = 0;
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        constructor() {
+          FakeWorker.instances++;
+        }
+        postMessage(message: { type: string; id?: number; language?: string; sessionId?: number }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "session-start") {
+            send({ type: "session-started", id: message.id });
+          } else if (message.type === "session-stop") {
+            send({
+              type: "finished",
+              id: message.id,
+              sessionId: message.sessionId,
+              events: [],
+            });
+          } else if (message.type === "stats") {
+            send({
+              type: "stats",
+              id: message.id,
+              language: "en",
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+      });
+      try {
+        await client.startMicrophone("en");
+        const stop1 = client.stopMicrophone();
+        const start = client.startMicrophone("en");
+        const stop2 = client.stopMicrophone();
+        await Promise.all([stop1, stop2, start]);
+        const liveTracks = globalThis.__micStreams.flatMap((stream) =>
+          stream.getTracks().filter((track) => track.readyState === "live"),
+        ).length;
+        return {
+          states,
+          liveTracks,
+          instances: FakeWorker.instances,
+          lastState: states[states.length - 1],
+        };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.equal(result.liveTracks, 0);
+    assert.equal(result.instances, 1);
+    assert.notEqual(result.lastState, "listening", result.states.join(","));
   } finally {
     await context.close();
   }

@@ -92,6 +92,7 @@ export class OtolithClient {
   private micGeneration = 0;
   private micStartPromise: Promise<void> | null = null;
   private micStopPromise: Promise<Transcript> | null = null;
+  private micStopCount = 0;
   private micSessionId: number | null = null;
   private pendingMicChunks: Float32Array[] = [];
   private pendingMicSamples = 0;
@@ -134,6 +135,7 @@ export class OtolithClient {
       throw new Error("wait for the file transcription to finish before changing the model");
     }
     if (this.micStopPromise) await this.micStopPromise.catch(() => {});
+    if (closeToken !== this.closeCount) throw new Error("client closed");
     if (this.micActive || this.mic) {
       throw new Error("stop the microphone before changing the model");
     }
@@ -165,11 +167,18 @@ export class OtolithClient {
     if (this.transcribingFile) {
       throw new Error("wait for the file transcription to finish before starting the microphone");
     }
+    const closeToken = this.closeCount;
+    const stopToken = this.micStopCount;
     // Create and resume the AudioContext inside the click gesture, before awaiting getUserMedia.
     const context = new AudioContext();
     if (context.state === "suspended") void context.resume().catch(() => {});
     try {
       if (this.micStopPromise) await this.micStopPromise.catch(() => {});
+      if (closeToken !== this.closeCount) throw new Error("client closed");
+      if (stopToken !== this.micStopCount) {
+        await context.close().catch(() => {});
+        return;
+      }
       if (this.micActive) throw new Error("microphone is already active");
       if (this.transcribingFile) {
         throw new Error("wait for the file transcription to finish before starting the microphone");
@@ -268,6 +277,7 @@ export class OtolithClient {
 
   /** Stop the microphone and return the final transcript. */
   stopMicrophone(): Promise<Transcript> {
+    this.micStopCount++;
     if (this.micStopPromise) return this.micStopPromise;
     if (!this.micActive && !this.mic) return Promise.resolve(this.transcript);
     const promise = this.doStopMicrophone();
@@ -341,6 +351,7 @@ export class OtolithClient {
     this.transcribingFile = true;
     try {
       if (this.micActive || this.mic || this.micStopPromise) await this.stopMicrophone();
+      if (closeToken !== this.closeCount) throw new Error("client closed");
       this.resetTranscript(language);
       this.inFlight++;
       this.clearIdleTimer();
@@ -422,10 +433,14 @@ export class OtolithClient {
 
   private async loadWorker(language: string): Promise<WorkerStats> {
     const modelFile = assetForLanguage(language).file;
-    if (this.initPromise && this.initLanguage === modelFile) return this.initPromise;
+    if (this.initPromise && this.initLanguage === modelFile) {
+      const stats = await this.initPromise;
+      return stats.language === language ? stats : { ...stats, language };
+    }
     if (this.initPromise) await this.initPromise.catch(() => {});
     if (this.worker && this.workerLanguage === modelFile && this.workerReady) {
-      return this.workerStats!;
+      const stats = this.workerStats!;
+      return stats.language === language ? stats : { ...stats, language };
     }
     if (this.worker) this.terminateWorker();
 

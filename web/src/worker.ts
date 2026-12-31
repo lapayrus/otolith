@@ -537,6 +537,7 @@ scope.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       case "session-start": {
         startSession(message.language, message.beam);
         sessionToken = message.id;
+        currentLanguage = message.language;
         post({ type: "session-started", id: message.id });
         break;
       }
@@ -561,6 +562,7 @@ scope.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
         break;
       }
       case "transcribe-file": {
+        currentLanguage = message.language;
         transcribeFile(message.id, message.language, message.beam, message.samples);
         break;
       }
