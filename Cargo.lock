@@ -473,7 +473,9 @@ name = "otolith-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "otolith",
+ "serde",
  "serde_json",
 ]
 

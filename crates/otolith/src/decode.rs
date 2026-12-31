@@ -1,12 +1,14 @@
+use std::fmt;
 use std::fs::File;
-use std::io::{Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Resampler};
+use rubato::{Fft, FixedSync, Indexing, Resampler};
 use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
@@ -36,18 +38,36 @@ static CODECS: LazyLock<CodecRegistry> = LazyLock::new(|| {
 /// Symphonia. Other formats are passed to `ffmpeg` when it is installed and in
 /// `PATH`.
 pub fn decode_file(path: impl AsRef<Path>) -> Result<Vec<f32>, Error> {
-    let path = path.as_ref();
+    decode_file_with_optional_limit(path.as_ref(), None)
+}
+
+/// Decode an audio file like [`decode_file`], failing with [`Error::Limit`] once
+/// the decoded audio exceeds `max_samples` mono 16 kHz samples. Native decoding
+/// stops within at most about five seconds of the cap (to allow codec delay and
+/// end-padding trims); the `ffmpeg` fallback stops reading at the cap.
+pub fn decode_file_with_limit(
+    path: impl AsRef<Path>,
+    max_samples: usize,
+) -> Result<Vec<f32>, Error> {
+    decode_file_with_optional_limit(path.as_ref(), Some(max_samples))
+}
+
+fn decode_file_with_optional_limit(
+    path: &Path,
+    max_samples: Option<usize>,
+) -> Result<Vec<f32>, Error> {
     let display = path.display().to_string();
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
         .map(str::to_ascii_lowercase);
     let file = File::open(path).map_err(|error| Error::Audio(format!("{display}: {error}")))?;
-    match decode_native(Box::new(file), extension.as_deref()) {
+    match decode_native(Box::new(file), extension.as_deref(), max_samples) {
         Ok(samples) => Ok(samples),
-        Err(native) => {
-            let fallback = decode_with_ffmpeg_file(path);
-            fallback_or_error(&display, native, fallback)
+        Err(DecodeFailure::Limit) => Err(limit_error(max_samples.unwrap_or(0))),
+        Err(DecodeFailure::Failed(native)) => {
+            let fallback = decode_with_ffmpeg_file(path, max_samples);
+            fallback_or_error(&display, native, fallback, max_samples)
         }
     }
 }
@@ -56,33 +76,65 @@ pub fn decode_file(path: impl AsRef<Path>) -> Result<Vec<f32>, Error> {
 ///
 /// Uses the same formats and `ffmpeg` fallback as [`decode_file`].
 pub fn decode_bytes(bytes: &[u8]) -> Result<Vec<f32>, Error> {
-    match decode_native(Box::new(Cursor::new(bytes)), None) {
+    match decode_native(Box::new(Cursor::new(bytes)), None, None) {
         Ok(samples) => Ok(samples),
-        Err(native) => {
+        Err(DecodeFailure::Limit) => Err(limit_error(0)),
+        Err(DecodeFailure::Failed(native)) => {
             let fallback = decode_with_ffmpeg_bytes(bytes);
-            fallback_or_error("audio", native, fallback)
+            fallback_or_error("audio", native, fallback, None)
         }
     }
+}
+
+#[derive(Debug)]
+enum DecodeFailure {
+    Failed(String),
+    Limit,
+}
+
+impl From<String> for DecodeFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl fmt::Display for DecodeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Failed(message) => f.write_str(message),
+            Self::Limit => f.write_str("audio exceeds the duration limit"),
+        }
+    }
+}
+
+fn limit_error(max_samples: usize) -> Error {
+    let seconds = max_samples as f64 / f64::from(SAMPLE_RATE);
+    Error::Limit(format!("audio is longer than {seconds:.1} seconds"))
 }
 
 fn fallback_or_error(
     source: &str,
     native: String,
-    fallback: Result<Option<Vec<f32>>, String>,
+    fallback: Result<Option<Vec<f32>>, FallbackError>,
+    max_samples: Option<usize>,
 ) -> Result<Vec<f32>, Error> {
     match fallback {
         Ok(Some(samples)) => Ok(samples),
         Ok(None) => Err(Error::Audio(format!(
             "{source}: {native}; ffmpeg not found"
         ))),
-        Err(error) => Err(Error::Audio(format!("{source}: {native}; {error}"))),
+        Err(FallbackError::Limit) => Err(limit_error(max_samples.unwrap_or(0))),
+        Err(FallbackError::Failed(error)) => {
+            Err(Error::Audio(format!("{source}: {native}; {error}")))
+        }
     }
 }
 
 fn decode_native(
     source: Box<dyn MediaSource + '_>,
     extension: Option<&str>,
-) -> Result<Vec<f32>, String> {
+    max_samples: Option<usize>,
+) -> Result<Vec<f32>, DecodeFailure> {
     let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
     if let Some(extension) = extension {
@@ -120,12 +172,16 @@ fn decode_native(
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|error| format!("codec: {error}"))?;
 
-    let mut mono = Vec::new();
+    let mut pending_packet = Vec::new();
+    let mut output: Option<OutputSink> = None;
+    let mut pre_skip_remaining = 0usize;
+    let mut mp4_limit = None;
+    let mut fed_frames = 0usize;
+    let mut decoded_frames = 0usize;
     let mut interleaved = Vec::new();
     let mut rate = 0u32;
     let mut channels = 0usize;
     let mut fine_timebase = false;
-    let mut last_packet_start = 0usize;
     let mut last_packet_dur = Duration::ZERO;
     loop {
         let packet = match format.next_packet() {
@@ -137,9 +193,11 @@ fn decode_native(
                 break;
             }
             Err(SymphoniaError::ResetRequired) => {
-                return Err("chained streams are not supported".to_string());
+                return Err(DecodeFailure::Failed(
+                    "chained streams are not supported".to_string(),
+                ));
             }
-            Err(error) => return Err(format!("read packet: {error}")),
+            Err(error) => return Err(format!("read packet: {error}").into()),
         };
         if packet.track_id != track_id {
             continue;
@@ -147,7 +205,7 @@ fn decode_native(
         let buffer = match decoder.decode(&packet) {
             Ok(buffer) => buffer,
             Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::IoError(_)) => continue,
-            Err(error) => return Err(format!("decode packet: {error}")),
+            Err(error) => return Err(format!("decode packet: {error}").into()),
         };
         let buffer_rate = buffer.spec().rate();
         let buffer_channels = buffer.spec().channels().count();
@@ -155,11 +213,37 @@ fn decode_native(
             rate = buffer_rate;
             channels = buffer_channels;
             if rate == 0 || channels == 0 {
-                return Err("audio has no sample rate or channels".to_string());
+                return Err(DecodeFailure::Failed(
+                    "audio has no sample rate or channels".to_string(),
+                ));
             }
             fine_timebase = fine_time_base(time_base, rate);
+            pre_skip_remaining = if params.codec == CODEC_ID_OPUS {
+                match delay {
+                    Some(delay) => frames_for_duration(Duration::from(delay), time_base, rate)
+                        .unwrap_or(delay as usize),
+                    None => opus_pre_skip(&params)
+                        .map(|samples| samples as u64 * rate as u64 / 48_000)
+                        .map_or(0, |samples| samples as usize),
+                }
+            } else {
+                0
+            };
+            // Symphonia's MP4 demuxer does not expose Opus end padding on the track;
+            // the movie duration is only the audio duration for non-fragmented single-track files.
+            mp4_limit = if is_mp4 && single_track && params.codec == CODEC_ID_OPUS {
+                media_duration
+                    .filter(|duration| !duration.is_zero())
+                    .and_then(|duration| frames_for_duration(duration, media_time_base, rate))
+                    .filter(|&frames| frames > 0)
+            } else {
+                None
+            };
+            output = Some(OutputSink::new(rate)?);
         } else if rate != buffer_rate || channels != buffer_channels {
-            return Err("audio format changes mid-stream".to_string());
+            return Err(DecodeFailure::Failed(
+                "audio format changes mid-stream".to_string(),
+            ));
         }
         let mut keep = buffer.frames();
         if fine_timebase
@@ -171,57 +255,215 @@ fn decode_native(
         if keep == 0 {
             continue;
         }
+        if let Some(max_samples) = max_samples
+            && u128::try_from(decoded_frames).unwrap_or(u128::MAX)
+                + u128::try_from(keep).unwrap_or(u128::MAX)
+                > u128::from(max_input_frames(max_samples, rate))
+        {
+            return Err(DecodeFailure::Limit);
+        }
+        decoded_frames = decoded_frames.saturating_add(keep);
+        if !pending_packet.is_empty() {
+            emit_frames(
+                &mut output,
+                &mut pre_skip_remaining,
+                mp4_limit,
+                &mut fed_frames,
+                &pending_packet,
+            )?;
+            pending_packet.clear();
+        }
         let slice = buffer.slice(..keep);
-        last_packet_start = mono.len();
         last_packet_dur = packet.dur;
         interleaved.resize(slice.samples_interleaved(), 0.0);
         slice.copy_to_slice_interleaved(&mut interleaved);
+        pending_packet.reserve(keep);
         for frame in interleaved.chunks_exact(channels) {
             let sum: f32 = frame.iter().sum();
-            mono.push(sum / channels as f32);
+            pending_packet.push(sum / channels as f32);
         }
     }
 
     if rate == 0 {
-        return Err("no decodable audio".to_string());
+        return Err(DecodeFailure::Failed("no decodable audio".to_string()));
     }
     if !fine_timebase
-        && last_packet_start < mono.len()
+        && !pending_packet.is_empty()
         && !last_packet_dur.is_zero()
         && let Some(valid_frames) = frames_for_duration(last_packet_dur, time_base, rate)
+        && valid_frames < pending_packet.len()
     {
-        let frames = mono.len() - last_packet_start;
-        if valid_frames < frames {
-            mono.truncate(last_packet_start + valid_frames);
+        pending_packet.truncate(valid_frames);
+    }
+    if !pending_packet.is_empty() {
+        emit_frames(
+            &mut output,
+            &mut pre_skip_remaining,
+            mp4_limit,
+            &mut fed_frames,
+            &pending_packet,
+        )?;
+    }
+    let samples = output.expect("rate set").finish()?;
+    if let Some(max_samples) = max_samples
+        && samples.len() > max_samples
+    {
+        return Err(DecodeFailure::Limit);
+    }
+    Ok(sanitize(samples))
+}
+
+fn emit_frames(
+    output: &mut Option<OutputSink>,
+    pre_skip_remaining: &mut usize,
+    mp4_limit: Option<usize>,
+    fed_frames: &mut usize,
+    mut frames: &[f32],
+) -> Result<(), DecodeFailure> {
+    let sink = output.as_mut().expect("rate started before emitting");
+    if *pre_skip_remaining > 0 {
+        let skip = (*pre_skip_remaining).min(frames.len());
+        *pre_skip_remaining -= skip;
+        frames = &frames[skip..];
+    }
+    if let Some(limit) = mp4_limit {
+        let remaining = limit.saturating_sub(*fed_frames);
+        if remaining == 0 {
+            return Ok(());
+        }
+        if frames.len() > remaining {
+            frames = &frames[..remaining];
         }
     }
-    let pre_skip = if params.codec == CODEC_ID_OPUS {
-        match delay {
-            Some(delay) => frames_for_duration(Duration::from(delay), time_base, rate)
-                .unwrap_or(delay as usize),
-            None => opus_pre_skip(&params)
-                .map(|samples| samples as u64 * rate as u64 / 48_000)
-                .map_or(0, |samples| samples as usize),
+    *fed_frames = (*fed_frames).saturating_add(frames.len());
+    if !frames.is_empty() {
+        sink.push(frames)?;
+    }
+    Ok(())
+}
+
+struct OutputSink {
+    output: Vec<f32>,
+    pending: Vec<f32>,
+    resampler: Option<Fft<f32>>,
+    delay_left: usize,
+    ratio: f64,
+    input_frames: usize,
+}
+
+impl OutputSink {
+    fn new(rate: u32) -> Result<Self, DecodeFailure> {
+        if !(8_000..=192_000).contains(&rate) {
+            return Err(DecodeFailure::Failed(format!(
+                "unsupported sample rate {rate}"
+            )));
         }
-    } else {
-        0
-    };
-    let trim = pre_skip.min(mono.len());
-    mono.drain(..trim);
-    if is_mp4
-        && single_track
-        && params.codec == CODEC_ID_OPUS
-        && let Some(duration) = media_duration
-        && !duration.is_zero()
-        && let Some(frames) = frames_for_duration(duration, media_time_base, rate)
-        && frames > 0
-    {
-        // Symphonia's MP4 demuxer does not expose Opus end padding on the track;
-        // the movie duration is only the audio duration for non-fragmented single-track files.
-        mono.truncate(frames);
+        if rate == SAMPLE_RATE {
+            return Ok(Self {
+                output: Vec::new(),
+                pending: Vec::new(),
+                resampler: None,
+                delay_left: 0,
+                ratio: 1.0,
+                input_frames: 0,
+            });
+        }
+        let resampler = Fft::<f32>::new(
+            rate as usize,
+            SAMPLE_RATE as usize,
+            1024,
+            1,
+            FixedSync::Both,
+        )
+        .map_err(|error| DecodeFailure::Failed(format!("resampler: {error}")))?;
+        let delay_left = resampler.output_delay();
+        let ratio = resampler.resample_ratio();
+        Ok(Self {
+            output: Vec::new(),
+            pending: Vec::new(),
+            resampler: Some(resampler),
+            delay_left,
+            ratio,
+            input_frames: 0,
+        })
     }
 
-    resample(mono, rate).map(sanitize)
+    fn push(&mut self, samples: &[f32]) -> Result<(), DecodeFailure> {
+        let chunk = match self.resampler.as_ref() {
+            Some(resampler) => resampler.input_frames_next(),
+            None => {
+                self.output.extend_from_slice(samples);
+                return Ok(());
+            }
+        };
+        self.input_frames = self.input_frames.saturating_add(samples.len());
+        self.pending.extend_from_slice(samples);
+        while self.pending.len() >= chunk {
+            let chunk_samples: Vec<f32> = self.pending.drain(..chunk).collect();
+            self.process_chunk(&chunk_samples, None)?;
+        }
+        Ok(())
+    }
+
+    fn process_chunk(
+        &mut self,
+        input: &[f32],
+        partial_len: Option<usize>,
+    ) -> Result<(), DecodeFailure> {
+        let resampler = self.resampler.as_mut().expect("fft resampler");
+        let adapter = InterleavedSlice::new(input, 1, input.len())
+            .map_err(|error| DecodeFailure::Failed(format!("resampler input: {error}")))?;
+        let indexing = partial_len.map(|len| Indexing::new().partial_len(len));
+        let chunk = resampler
+            .process(&adapter, indexing.as_ref())
+            .map_err(|error| DecodeFailure::Failed(format!("resample: {error}")))?;
+        let data = chunk.take_data();
+        if self.delay_left > 0 {
+            let skip = self.delay_left.min(data.len());
+            self.delay_left -= skip;
+            self.output.extend_from_slice(&data[skip..]);
+        } else {
+            self.output.extend_from_slice(&data);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<f32>, DecodeFailure> {
+        let Some(chunk_frames) = self
+            .resampler
+            .as_ref()
+            .map(|resampler| resampler.input_frames_next())
+        else {
+            return Ok(self.output);
+        };
+        if !self.pending.is_empty() {
+            let partial = self.pending.len();
+            let tail = std::mem::take(&mut self.pending);
+            self.process_chunk(&tail, Some(partial))?;
+        }
+        if self.input_frames > 0 {
+            let desired = (self.ratio * self.input_frames as f64).ceil() as usize;
+            let zeros = vec![0.0f32; chunk_frames];
+            while self.output.len() < desired {
+                self.process_chunk(&zeros, Some(0))?;
+            }
+            self.output.truncate(desired);
+        } else {
+            self.output.clear();
+        }
+        Ok(self.output)
+    }
+}
+
+// Allow codec delay and end-padding trims before checking the exact duration after
+// decoding. Extra decoded audio stays bounded to a few seconds over the limit.
+fn max_input_frames(max_samples: usize, rate: u32) -> u64 {
+    const SLACK_SECONDS: u32 = 5;
+    let max_output = u128::try_from(max_samples)
+        .unwrap_or(u128::MAX)
+        .saturating_add(u128::from(SAMPLE_RATE) * u128::from(SLACK_SECONDS));
+    let frames = max_output.saturating_mul(u128::from(rate)) / u128::from(SAMPLE_RATE);
+    u64::try_from(frames).unwrap_or(u64::MAX)
 }
 
 fn fine_time_base(time_base: Option<TimeBase>, rate: u32) -> bool {
@@ -264,55 +506,48 @@ fn opus_pre_skip(params: &AudioCodecParameters) -> Option<u16> {
     }
 }
 
+#[cfg(test)]
 fn resample(samples: Vec<f32>, rate: u32) -> Result<Vec<f32>, String> {
-    if samples.is_empty() || rate == SAMPLE_RATE {
-        return Ok(samples);
-    }
-    if rate == 0 {
-        return Err("invalid sample rate 0".to_string());
-    }
-    if !(8_000..=192_000).contains(&rate) {
-        return Err(format!("unsupported sample rate {rate}"));
-    }
-    let frames = samples.len();
-    let mut resampler = Fft::<f32>::new(
-        rate as usize,
-        SAMPLE_RATE as usize,
-        1024,
-        1,
-        FixedSync::Both,
-    )
-    .map_err(|error| format!("resampler: {error}"))?;
-    let input = InterleavedSlice::new(&samples, 1, frames)
-        .map_err(|error| format!("resampler input: {error}"))?;
-    let output = resampler
-        .process_all(&input, frames, None)
-        .map_err(|error| format!("resample: {error}"))?;
-    Ok(output.take_data())
+    let mut sink = OutputSink::new(rate).map_err(|error| error.to_string())?;
+    sink.push(&samples).map_err(|error| error.to_string())?;
+    sink.finish().map_err(|error| error.to_string())
 }
 
-fn sanitize(samples: Vec<f32>) -> Vec<f32> {
+fn sanitize(mut samples: Vec<f32>) -> Vec<f32> {
+    for sample in &mut samples {
+        *sample = if sample.is_finite() {
+            sample.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
     samples
-        .into_iter()
-        .map(|sample| {
-            if sample.is_finite() {
-                sample.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            }
-        })
-        .collect()
 }
 
-fn decode_with_ffmpeg_file(path: &Path) -> Result<Option<Vec<f32>>, String> {
+enum FallbackError {
+    Failed(String),
+    Limit,
+}
+
+impl From<String> for FallbackError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+fn decode_with_ffmpeg_file(
+    path: &Path,
+    max_samples: Option<usize>,
+) -> Result<Option<Vec<f32>>, FallbackError> {
     check_manifest_file(path)?;
-    run_ffmpeg(path)
+    run_ffmpeg(path, max_samples)
 }
 
-fn decode_with_ffmpeg_bytes(bytes: &[u8]) -> Result<Option<Vec<f32>>, String> {
+fn decode_with_ffmpeg_bytes(bytes: &[u8]) -> Result<Option<Vec<f32>>, FallbackError> {
     check_manifest_bytes(bytes)?;
-    let temp = write_temp_file(bytes).map_err(|error| format!("temp file: {error}"))?;
-    run_ffmpeg(&temp.path)
+    let temp = write_temp_file(bytes)
+        .map_err(|error| FallbackError::Failed(format!("temp file: {error}")))?;
+    run_ffmpeg(&temp.path, None)
 }
 
 fn check_manifest_file(path: &Path) -> Result<(), String> {
@@ -397,7 +632,7 @@ fn ffmpeg_input_path(path: &Path) -> Result<PathBuf, String> {
     Ok(current.join(path))
 }
 
-fn run_ffmpeg(path: &Path) -> Result<Option<Vec<f32>>, String> {
+fn run_ffmpeg(path: &Path, max_samples: Option<usize>) -> Result<Option<Vec<f32>>, FallbackError> {
     let input = ffmpeg_input_path(path)?;
     let mut command = Command::new("ffmpeg");
     command
@@ -412,29 +647,90 @@ fn run_ffmpeg(path: &Path) -> Result<Option<Vec<f32>>, String> {
         .arg(&input)
         .args(["-vn", "-map", "0:a:0", "-ac", "1", "-ar"])
         .arg(SAMPLE_RATE.to_string())
-        .args(["-f", "f32le", "-acodec", "pcm_f32le", "-"]);
-    let output = match command.output() {
-        Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot run ffmpeg: {error}")),
+        .args(["-f", "f32le", "-acodec", "pcm_f32le", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot run ffmpeg: {error}").into()),
     };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("ffmpeg failed: {}", stderr.trim()));
+    let mut stderr = match child.stderr.take() {
+        Some(mut pipe) => {
+            match thread::Builder::new()
+                .name("ffmpeg-stderr".into())
+                .spawn(move || {
+                    let mut message = String::new();
+                    let _ = pipe.read_to_string(&mut message);
+                    message
+                }) {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("start stderr reader: {error}").into());
+                }
+            }
+        }
+        None => None,
+    };
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| FallbackError::Failed("ffmpeg has no stdout".to_string()))?;
+    let samples = match read_ffmpeg_stream(&mut stdout, max_samples) {
+        Ok(samples) => samples,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(handle) = stderr.take() {
+                let _ = handle.join();
+            }
+            return Err(error);
+        }
+    };
+    let status = child
+        .wait()
+        .map_err(|error| FallbackError::Failed(format!("wait ffmpeg: {error}")))?;
+    let message = stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        return Err(format!("ffmpeg failed: {}", message.trim()).into());
     }
-    parse_ffmpeg_output(&output.stdout).map(Some)
+    Ok(Some(samples))
 }
 
-fn parse_ffmpeg_output(bytes: &[u8]) -> Result<Vec<f32>, String> {
-    if !bytes.len().is_multiple_of(4) {
-        return Err("ffmpeg returned truncated audio".to_string());
+fn read_ffmpeg_stream(
+    reader: &mut impl Read,
+    max_samples: Option<usize>,
+) -> Result<Vec<f32>, FallbackError> {
+    let mut samples = Vec::new();
+    let mut pending = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("read ffmpeg output: {error}").into()),
+        };
+        pending.extend_from_slice(&buffer[..read]);
+        let complete = pending.len() / 4 * 4;
+        for chunk in pending[..complete].as_chunks::<4>().0 {
+            samples.push(f32::from_le_bytes(*chunk));
+        }
+        pending.drain(..complete);
+        if let Some(max_samples) = max_samples
+            && samples.len() > max_samples
+        {
+            return Err(FallbackError::Limit);
+        }
     }
-    let samples = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect();
+    if !pending.is_empty() {
+        return Err("ffmpeg returned truncated audio".to_string().into());
+    }
     Ok(sanitize(samples))
 }
 
@@ -483,6 +779,57 @@ fn write_temp_file(bytes: &[u8]) -> std::io::Result<TempFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Seek, SeekFrom};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingSource {
+        inner: Cursor<Vec<u8>>,
+        read: Arc<AtomicUsize>,
+    }
+
+    impl Read for CountingSource {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.inner.read(buf)?;
+            self.read.fetch_add(read, Ordering::Relaxed);
+            Ok(read)
+        }
+    }
+
+    impl Seek for CountingSource {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl MediaSource for CountingSource {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.inner.get_ref().len() as u64)
+        }
+    }
+
+    fn silence_wav(sample_rate: u32, seconds: u32) -> Vec<u8> {
+        let data_size = seconds * sample_rate * 2;
+        let mut wav = Vec::with_capacity(44 + data_size as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_size.to_le_bytes());
+        wav.resize(44 + data_size as usize, 0);
+        wav
+    }
 
     #[test]
     fn resamples_to_16k_without_losing_level() {
@@ -517,7 +864,7 @@ mod tests {
             .and_then(|extension| extension.to_str())
             .map(str::to_ascii_lowercase);
         let file = std::fs::File::open(&path).unwrap();
-        decode_native(Box::new(file), extension.as_deref())
+        decode_native(Box::new(file), extension.as_deref(), None)
             .unwrap_or_else(|error| panic!("{name}: {error}"))
     }
 
@@ -602,8 +949,97 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/audio/sample-no-duration.webm");
         let file = std::fs::File::open(&path).unwrap();
-        let samples = decode_native(Box::new(file), Some("webm")).unwrap();
+        let samples = decode_native(Box::new(file), Some("webm"), None).unwrap();
         assert!(samples.len() > 23_000, "{} samples", samples.len());
+    }
+
+    #[test]
+    fn stops_native_decode_early_at_duration_limit() {
+        let wav = silence_wav(SAMPLE_RATE, 20);
+        let total = wav.len();
+        let read = Arc::new(AtomicUsize::new(0));
+        let source = CountingSource {
+            inner: Cursor::new(wav),
+            read: Arc::clone(&read),
+        };
+        let result = decode_native(Box::new(source), Some("wav"), Some(SAMPLE_RATE as usize));
+        assert!(matches!(result, Err(DecodeFailure::Limit)), "{result:?}");
+        let read = read.load(Ordering::Relaxed);
+        assert!(read < total, "read {read} of {total} bytes");
+        assert!(
+            read < 250_000,
+            "read too much before stopping: {read} bytes"
+        );
+    }
+
+    #[test]
+    fn stops_high_rate_decode_early_at_duration_limit() {
+        let wav = silence_wav(192_000, 20);
+        let total = wav.len();
+        let read = Arc::new(AtomicUsize::new(0));
+        let source = CountingSource {
+            inner: Cursor::new(wav),
+            read: Arc::clone(&read),
+        };
+        let result = decode_native(Box::new(source), Some("wav"), Some(SAMPLE_RATE as usize));
+        assert!(matches!(result, Err(DecodeFailure::Limit)), "{result:?}");
+        let read = read.load(Ordering::Relaxed);
+        assert!(read < total, "read {read} of {total} bytes");
+        assert!(
+            read < 3_000_000,
+            "read too much before stopping: {read} bytes"
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_sample_rate_early() {
+        let wav = silence_wav(655_350, 1);
+        let source = CountingSource {
+            inner: Cursor::new(wav),
+            read: Arc::new(AtomicUsize::new(0)),
+        };
+        let result = decode_native(Box::new(source), Some("wav"), Some(SAMPLE_RATE as usize));
+        match result {
+            Err(DecodeFailure::Failed(message)) => {
+                assert!(
+                    message.contains("unsupported sample rate 655350"),
+                    "{message}"
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stops_reading_ffmpeg_stream_at_duration_limit() {
+        struct CountingReader {
+            inner: Cursor<Vec<u8>>,
+            read: Arc<AtomicUsize>,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.inner.read(buf)?;
+                self.read.fetch_add(read, Ordering::Relaxed);
+                Ok(read)
+            }
+        }
+
+        let bytes = vec![0u8; 20 * SAMPLE_RATE as usize * 4];
+        let total = bytes.len();
+        let read = Arc::new(AtomicUsize::new(0));
+        let mut reader = CountingReader {
+            inner: Cursor::new(bytes),
+            read: Arc::clone(&read),
+        };
+        let result = read_ffmpeg_stream(&mut reader, Some(SAMPLE_RATE as usize));
+        assert!(matches!(result, Err(FallbackError::Limit)));
+        let read = read.load(Ordering::Relaxed);
+        assert!(read < total, "read {read} of {total} bytes");
+        assert!(
+            read < 200_000,
+            "read too much before stopping: {read} bytes"
+        );
     }
 
     #[test]
