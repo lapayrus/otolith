@@ -478,6 +478,43 @@ fn concurrent_starts_leave_one_server() {
 }
 
 #[test]
+fn rejects_unresolvable_configured_language() {
+    let dir = TempDir::new("bad-language");
+    let socket = dir.path().join("otolith.sock");
+    let output = Command::new(binary())
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .args(["--language", "ckb"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not supported by the selected model"),
+        "{stderr}"
+    );
+    assert!(!socket.exists());
+}
+
+#[test]
+fn rejects_request_languages_outside_the_model() {
+    let dir = TempDir::new("request-language");
+    let socket = dir.path().join("otolith.sock");
+    let mut server = Server::start(&socket, ["--model", "en-ru-uk.tzf", "--idle-timeout", "5"]);
+    server.wait_ready();
+
+    let bad = send(
+        &socket,
+        &json!({"path": "missing.wav", "language": "garbage"}),
+    );
+    assert_eq!(bad["error"]["kind"], "language", "{bad}");
+
+    let good = send(&socket, &json!({"path": "missing.wav", "language": "en"}));
+    assert_eq!(good["error"]["kind"], "audio", "{good}");
+}
+
+#[test]
 fn accepts_forced_language_variants_from_the_model() {
     let dir = TempDir::new("variants");
     let socket = dir.path().join("otolith.sock");

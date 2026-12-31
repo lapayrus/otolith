@@ -217,11 +217,6 @@ fn decode_native(
                     "audio has no sample rate or channels".to_string(),
                 ));
             }
-            if !(8_000..=192_000).contains(&rate) {
-                return Err(DecodeFailure::Failed(format!(
-                    "unsupported sample rate {rate}"
-                )));
-            }
             fine_timebase = fine_time_base(time_base, rate);
             pre_skip_remaining = if params.codec == CODEC_ID_OPUS {
                 match delay {

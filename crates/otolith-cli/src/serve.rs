@@ -17,7 +17,8 @@ mod unix {
     use serde_json::{Value, json};
 
     use crate::{
-        CliError, EXIT_IO, MAX_BEAM, ModelOptions, ServeArgs, model_manager, validate_target,
+        CliError, EXIT_IO, EXIT_LANGUAGE, MAX_BEAM, ModelOptions, ServeArgs, model_manager,
+        validate_target,
     };
 
     const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -248,11 +249,6 @@ mod unix {
 
         let manager = model_manager(model_options)?;
         validate_target(&manager, args.language.as_deref(), args.model.as_deref())?;
-        let socket_path = match args.socket {
-            Some(path) => path,
-            None => default_socket_path()?,
-        };
-        let (listener, _socket_guard) = bind_socket(&socket_path)?;
         let languages = match (&args.language, &args.model) {
             (_, Some(name)) => manager.catalog().asset(name)?.languages.clone(),
             (Some(code), None) => manager
@@ -262,6 +258,19 @@ mod unix {
                 .clone(),
             (None, None) => unreachable!("target validated above"),
         };
+        if let Some(code) = &args.language
+            && resolve_language(&languages, code).is_none()
+        {
+            return Err(CliError::new(
+                EXIT_LANGUAGE,
+                format!("language {code:?} is not supported by the selected model"),
+            ));
+        }
+        let socket_path = match args.socket {
+            Some(path) => path,
+            None => default_socket_path()?,
+        };
+        let (listener, _socket_guard) = bind_socket(&socket_path)?;
 
         let context = Arc::new(Context {
             manager,
@@ -602,8 +611,12 @@ mod unix {
         match forced {
             Some(forced) => {
                 if let Some(requested) = requested.as_deref() {
-                    let forced_language = resolve_language(languages, forced);
-                    if resolve_language(languages, requested) != forced_language {
+                    let Some(forced_language) = resolve_language(languages, forced) else {
+                        return Err(ServeError::Language(format!(
+                            "language {forced:?} is not supported by the selected model"
+                        )));
+                    };
+                    if resolve_language(languages, requested) != Some(forced_language) {
                         return Err(ServeError::Language(format!(
                             "server is configured for language {forced:?}, not {requested:?}"
                         )));
@@ -611,7 +624,16 @@ mod unix {
                 }
                 Ok(Some(forced.to_string()))
             }
-            None => Ok(requested),
+            None => {
+                if let Some(requested) = requested.as_deref()
+                    && resolve_language(languages, requested).is_none()
+                {
+                    return Err(ServeError::Language(format!(
+                        "language {requested:?} is not supported by the loaded model"
+                    )));
+                }
+                Ok(requested.to_owned())
+            }
         }
     }
 
