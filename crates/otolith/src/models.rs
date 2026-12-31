@@ -668,10 +668,10 @@ impl TempFile {
     }
 
     fn persist(mut self, destination: &Path) -> Result<(), Error> {
-        if let Some(mut file) = self.file.take() {
-            file.flush().map_err(|error| {
+        if let Some(file) = self.file.take() {
+            file.sync_all().map_err(|error| {
                 Error::Model(format!(
-                    "flush temporary model for {}: {error}",
+                    "sync temporary model for {}: {error}",
                     destination.display()
                 ))
             })?;

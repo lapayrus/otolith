@@ -275,7 +275,7 @@ fn non_hidden_entries(dir: &Path) -> Vec<String> {
         .unwrap()
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| !name.starts_with('.'))
+        .filter(|name| !name.ends_with(".lock"))
         .collect();
     entries.sort();
     entries
@@ -380,8 +380,9 @@ fn downloads_verified_models_once_and_reuses_cache() {
         format!("/resolve/{revision}/models/{}", fixture.gzip)
     );
     assert!(!requests[0].path.contains('?'));
+    let user_agent = format!("user-agent: otolith/{}", env!("CARGO_PKG_VERSION"));
     assert!(
-        requests[0].headers.contains("user-agent: otolith/0.1.0"),
+        requests[0].headers.contains(&user_agent),
         "{}",
         requests[0].headers
     );
@@ -390,6 +391,32 @@ fn downloads_verified_models_once_and_reuses_cache() {
     drop(server);
     assert_eq!(manager.ensure_language("en").unwrap(), path);
     assert_eq!(manager.ensure_asset("en-test.tzf").unwrap(), path);
+}
+
+#[test]
+#[cfg(unix)]
+fn cached_files_are_private_on_unix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::new("permissions");
+    let source = dir.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    let fixture = Fixture::new("en-test.tzf", b"model bytes");
+    fs::write(source.join(&fixture.gzip), &fixture.compressed).unwrap();
+    let catalog = make_catalog(
+        "http://unused.invalid",
+        "rev-permissions",
+        &[(&fixture, &["en"])],
+        &[("en", "en-test.tzf")],
+    );
+    let manager = ModelManager::with_catalog(dir.path().join("cache"), catalog)
+        .with_source(ModelSource::Directory(source))
+        .unwrap();
+    let unpacked = manager.ensure_language("en").unwrap();
+    for path in [unpacked, manager.cache_dir().join(&fixture.gzip)] {
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{} has mode {:o}", path.display(), mode);
+    }
 }
 
 #[test]
