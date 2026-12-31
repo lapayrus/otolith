@@ -58,10 +58,13 @@ jobs:
           if [ "${RUNNER_OS}" = "Linux" ] && [ "${{ matrix.musl }}" = "true" ]; then
             export CC_x86_64_unknown_linux_musl=musl-gcc
             export CC_aarch64_unknown_linux_musl=musl-gcc
-            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           fi
           cargo build --release --locked --target "${{ matrix.target }}" -p otolith-cli
+          binary="target/${{ matrix.target }}/release/otolith"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            binary="${binary}.exe"
+          fi
+          "${binary}" --version
       - name: Package
         shell: bash
         run: |
