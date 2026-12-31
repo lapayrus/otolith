@@ -10,6 +10,7 @@ converted to stereo 44.1 kHz PCM16 (`sample.wav`), and encoded with ffmpeg:
 - `sample.ogg`: Vorbis (libvorbis q4)
 - `sample.opus`: Ogg Opus (libopus 64 kbps)
 - `sample.webm`: WebM Opus (libopus 64 kbps)
+- `sample.mp4`: Opus in MP4 (libopus 64 kbps)
 - `sample-no-duration.webm`: live WebM Opus without `Duration` or `DefaultDuration`, so packets carry no duration
 - `sample.wma`: WMA v2 (ffmpeg wmav2 96 kbps), used by the ffmpeg fallback test
 

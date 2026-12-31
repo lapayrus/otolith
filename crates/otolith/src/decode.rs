@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -7,12 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
-use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::well_known::FORMAT_ID_ISOMP4;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
@@ -96,7 +97,8 @@ fn decode_native(
         )
         .map_err(|error| format!("probe: {error}"))?;
 
-    let (track_id, params, delay, time_base) = {
+    let is_mp4 = format.format_info().format == FORMAT_ID_ISOMP4;
+    let (track_id, mut params, delay, time_base) = {
         let track = format
             .default_track(TrackType::Audio)
             .ok_or_else(|| "no audio track".to_string())?;
@@ -108,6 +110,9 @@ fn decode_native(
             .clone();
         (track.id, params, track.delay, track.time_base)
     };
+    if is_mp4 && params.codec == CODEC_ID_OPUS {
+        normalize_mp4_opus_head(&mut params);
+    }
     let mut decoder = CODECS
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|error| format!("codec: {error}"))?;
@@ -200,9 +205,21 @@ fn frames_for_duration(
     usize::try_from(frames).ok()
 }
 
-fn opus_pre_skip(params: &symphonia::core::codecs::audio::AudioCodecParameters) -> Option<u16> {
+fn normalize_mp4_opus_head(params: &mut AudioCodecParameters) {
+    // Symphonia's MP4 dOps atom keeps these multi-byte OpusHead fields big-endian.
+    let Some(extra) = params.extra_data.as_deref_mut() else {
+        return;
+    };
+    if extra.len() >= 18 && extra.starts_with(b"OpusHead") {
+        extra[10..12].reverse();
+        extra[12..16].reverse();
+        extra[16..18].reverse();
+    }
+}
+
+fn opus_pre_skip(params: &AudioCodecParameters) -> Option<u16> {
     let extra = params.extra_data.as_ref()?;
-    if extra.len() >= 12 && &extra[..8] == b"OpusHead" {
+    if extra.len() >= 12 && extra.starts_with(b"OpusHead") {
         Some(u16::from_le_bytes([extra[10], extra[11]]))
     } else {
         None
@@ -250,9 +267,55 @@ fn sanitize(samples: Vec<f32>) -> Vec<f32> {
 }
 
 fn decode_with_ffmpeg_file(path: &Path) -> Result<Option<Vec<f32>>, String> {
+    check_manifest_file(path)?;
+    run_ffmpeg(path)
+}
+
+fn decode_with_ffmpeg_bytes(bytes: &[u8]) -> Result<Option<Vec<f32>>, String> {
+    check_manifest(bytes)?;
+    let temp = write_temp_file(bytes).map_err(|error| format!("temp file: {error}"))?;
+    run_ffmpeg(&temp.path)
+}
+
+fn check_manifest_file(path: &Path) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|error| format!("open input: {error}"))?;
+    let mut prefix = [0u8; 4096];
+    let read = file
+        .read(&mut prefix)
+        .map_err(|error| format!("read input: {error}"))?;
+    check_manifest(&prefix[..read])
+}
+
+fn check_manifest(prefix: &[u8]) -> Result<(), String> {
+    let prefix = prefix.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(prefix);
+    let start = prefix
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(prefix.len());
+    let bytes = &prefix[start..];
+    let starts =
+        |text: &[u8]| bytes.len() >= text.len() && bytes[..text.len()].eq_ignore_ascii_case(text);
+    if bytes.first() == Some(&b'<')
+        || starts(b"#EXTM3U")
+        || starts(b"ffconcat")
+        || starts(b"[playlist]")
+    {
+        return Err("playlist or manifest inputs are not supported".to_string());
+    }
+    Ok(())
+}
+
+fn run_ffmpeg(path: &Path) -> Result<Option<Vec<f32>>, String> {
     let mut command = Command::new("ffmpeg");
     command
-        .args(["-v", "error", "-nostdin", "-i"])
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-nostdin",
+            "-i",
+        ])
         .arg(path)
         .args(["-vn", "-map", "0:a:0", "-ac", "1", "-ar"])
         .arg(SAMPLE_RATE.to_string())
@@ -267,11 +330,6 @@ fn decode_with_ffmpeg_file(path: &Path) -> Result<Option<Vec<f32>>, String> {
         return Err(format!("ffmpeg failed: {}", stderr.trim()));
     }
     parse_ffmpeg_output(&output.stdout).map(Some)
-}
-
-fn decode_with_ffmpeg_bytes(bytes: &[u8]) -> Result<Option<Vec<f32>>, String> {
-    let temp = write_temp_file(bytes).map_err(|error| format!("temp file: {error}"))?;
-    decode_with_ffmpeg_file(&temp.path)
 }
 
 fn parse_ffmpeg_output(bytes: &[u8]) -> Result<Vec<f32>, String> {
@@ -355,6 +413,73 @@ mod tests {
     fn rejects_out_of_range_sample_rate() {
         assert!(resample(vec![0.0], 1).is_err());
         assert!(resample(vec![0.0], 4_000_000_000).is_err());
+    }
+
+    fn native_fixture(name: &str) -> Vec<f32> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/audio")
+            .join(name);
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        let file = std::fs::File::open(&path).unwrap();
+        decode_native(Box::new(file), extension.as_deref())
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+    }
+
+    fn correlation(a: &[f32], b: &[f32]) -> f64 {
+        let n = a.len().min(b.len());
+        let mut dot = 0f64;
+        let mut aa = 0f64;
+        let mut bb = 0f64;
+        for i in 0..n {
+            let x = f64::from(a[i]);
+            let y = f64::from(b[i]);
+            dot += x * y;
+            aa += x * x;
+            bb += y * y;
+        }
+        dot / (aa.sqrt() * bb.sqrt())
+    }
+
+    #[test]
+    fn decodes_all_supported_formats_natively() {
+        let wav = native_fixture("sample.wav");
+        assert_eq!(wav.len(), 24_000);
+        for (name, max_delta, aligned) in [
+            ("sample.wav", 0, true),
+            ("sample.mp3", 0, true),
+            ("sample.m4a", 700, false),
+            ("sample.flac", 0, true),
+            ("sample.ogg", 0, true),
+            ("sample.opus", 0, true),
+            ("sample.webm", 8, true),
+            ("sample.mp4", 300, true),
+        ] {
+            let samples = native_fixture(name);
+            let delta = samples.len().abs_diff(24_000);
+            assert!(delta <= max_delta, "{name}: {} samples", samples.len());
+            if aligned {
+                assert!(correlation(&wav, &samples) > 0.99, "{name}: misaligned");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_playlists_and_manifests() {
+        for bad in [
+            b"#EXTM3U\n".as_slice(),
+            b"\xEF\xBB\xBF#EXTM3U\n",
+            b" \n\tffconcat version 1.0\n",
+            b"<?xml version=\"1.0\"?><MPD></MPD>",
+            b"<MPD></MPD>",
+            b"[playlist]\nFile1=song.mp3\n",
+        ] {
+            assert!(check_manifest(bad).is_err());
+        }
+        assert!(check_manifest(b"RIFF....WAVE").is_ok());
+        assert!(check_manifest(b"ID3\x04").is_ok());
     }
 
     #[test]

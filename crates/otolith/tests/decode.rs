@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use otolith::{Error, decode_bytes, decode_file};
 
-const FORMATS: [&str; 7] = ["wav", "mp3", "m4a", "flac", "ogg", "opus", "webm"];
+const FORMATS: [&str; 8] = ["wav", "mp3", "m4a", "flac", "ogg", "opus", "webm", "mp4"];
 const EXPECTED_SAMPLES: usize = 24_000; // 1.5 s at 16 kHz
 
 fn audio_dir() -> PathBuf {
@@ -56,7 +56,7 @@ fn decodes_supported_files_to_16k_mono() {
 
 #[test]
 fn decodes_supported_bytes() {
-    for name in ["sample.m4a", "sample.webm", "sample.mp3"] {
+    for name in ["sample.m4a", "sample.mp4", "sample.webm", "sample.mp3"] {
         let bytes = fs::read(audio_dir().join(name)).unwrap();
         let samples = decode_bytes(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"));
         check_clip(name, &samples);
@@ -90,7 +90,7 @@ fn uses_ffmpeg_fallback_for_other_formats() {
 fn opus_trims_encoder_delay_and_padding() {
     let dir = audio_dir();
     let wav = decode_file(dir.join("sample.wav")).unwrap();
-    for (name, max_delta) in [("sample.opus", 0), ("sample.webm", 8)] {
+    for (name, max_delta) in [("sample.opus", 0), ("sample.webm", 8), ("sample.mp4", 300)] {
         let samples = decode_file(dir.join(name)).unwrap();
         let delta = samples.len().abs_diff(EXPECTED_SAMPLES);
         assert!(delta <= max_delta, "{name}: {} samples", samples.len());
@@ -112,6 +112,22 @@ fn truncated_audio_returns_error() {
     let bytes = fs::read(audio_dir().join("sample.mp3")).unwrap();
     let error = decode_bytes(&bytes[..500]).unwrap_err();
     assert!(matches!(error, Error::Audio(_)));
+}
+
+#[test]
+fn rejects_playlists_and_manifests() {
+    let playlist = format!("#EXTM3U\n{}\n", audio_dir().join("sample.wav").display());
+    let error = decode_bytes(playlist.as_bytes()).unwrap_err();
+    assert!(matches!(error, Error::Audio(_)));
+    assert!(error.to_string().contains("playlist"), "{error}");
+
+    let path = std::env::temp_dir().join(format!("otolith-test-{}.m3u8", std::process::id()));
+    fs::write(&path, &playlist).unwrap();
+    let result = decode_file(&path);
+    let _ = fs::remove_file(&path);
+    let error = result.unwrap_err();
+    assert!(matches!(error, Error::Audio(_)));
+    assert!(error.to_string().contains("playlist"), "{error}");
 }
 
 #[test]
