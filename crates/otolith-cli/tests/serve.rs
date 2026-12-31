@@ -1,0 +1,337 @@
+#![cfg(unix)]
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_otolith")
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "otolith-serve-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Server {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Server {
+    fn start<I, S>(socket: &Path, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let child = Command::new(binary())
+            .arg("serve")
+            .arg("--socket")
+            .arg(socket)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self {
+            child,
+            socket: socket.to_path_buf(),
+        }
+    }
+
+    fn wait_ready(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                let stderr = self.stderr();
+                panic!("server exited early with {status}: {stderr}");
+            }
+            if let Ok(metadata) = fs::symlink_metadata(&self.socket)
+                && metadata.file_type().is_socket()
+                && metadata.permissions().mode() & 0o777 == 0o600
+                && UnixStream::connect(&self.socket).is_ok()
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "server did not listen on {}",
+                self.socket.display()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_exit(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("server did not exit");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn stderr(&mut self) -> String {
+        let mut stderr = String::new();
+        if let Some(pipe) = self.child.stderr.as_mut() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        stderr
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn send_line(socket: &Path, line: &str) -> Value {
+    let mut stream = UnixStream::connect(socket).expect("connect to server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(line.as_bytes()).unwrap();
+    if !line.ends_with('\n') {
+        stream.write_all(b"\n").unwrap();
+    }
+    stream.flush().unwrap();
+    let mut response = String::new();
+    BufReader::new(stream).read_line(&mut response).unwrap();
+    serde_json::from_str(&response)
+        .unwrap_or_else(|error| panic!("invalid response {response:?}: {error}"))
+}
+
+fn send(socket: &Path, request: &Value) -> Value {
+    send_line(socket, &request.to_string())
+}
+
+fn write_silence_wav(path: &Path, seconds: f32) {
+    let samples = (seconds * 16_000.0) as u32;
+    let data_size = samples * 2;
+    let mut wav = Vec::with_capacity(44 + data_size as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&16_000u32.to_le_bytes());
+    wav.extend_from_slice(&(16_000u32 * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_size.to_le_bytes());
+    wav.resize(44 + data_size as usize, 0);
+    fs::write(path, wav).unwrap();
+}
+
+#[test]
+fn serves_on_private_socket_and_exits_when_idle() {
+    let dir = TempDir::new("idle");
+    let socket = dir.path().join("otolith.sock");
+    // A socket file left by a dead process is replaced.
+    let stale = UnixListener::bind(&socket).unwrap();
+    drop(stale);
+
+    let mut server = Server::start(&socket, ["--language", "en", "--idle-timeout", "1"]);
+    server.wait_ready();
+
+    let metadata = fs::symlink_metadata(&socket).unwrap();
+    assert!(metadata.file_type().is_socket());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+
+    let status = server.wait_exit();
+    let stderr = server.stderr();
+    assert!(status.success(), "exit {status}: {stderr}");
+    assert!(!socket.exists());
+}
+
+#[test]
+fn rejects_bad_requests_and_enforces_limits() {
+    let dir = TempDir::new("limits");
+    let socket = dir.path().join("otolith.sock");
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let cache = dir.path().join("cache");
+    let big_file = dir.path().join("big.bin");
+    fs::write(&big_file, vec![0u8; 300_001]).unwrap();
+    let long_wav = dir.path().join("long.wav");
+    write_silence_wav(&long_wav, 2.5);
+    let short_wav = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/sample.wav");
+
+    let mut server = Server::start(
+        &socket,
+        [
+            "--language",
+            "en",
+            "--model-dir",
+            cache.to_str().unwrap(),
+            "--source-dir",
+            source.to_str().unwrap(),
+            "--idle-timeout",
+            "10",
+            "--max-file-bytes",
+            "300000",
+            "--max-duration",
+            "2",
+        ],
+    );
+    server.wait_ready();
+
+    let invalid_json = send_line(&socket, "{");
+    assert_eq!(invalid_json["ok"], false);
+    assert_eq!(invalid_json["error"]["kind"], "usage");
+
+    let empty = send_line(&socket, "");
+    assert_eq!(empty["error"]["kind"], "usage");
+
+    let missing_path = send(&socket, &json!({}));
+    assert_eq!(missing_path["error"]["kind"], "usage");
+
+    let bad_beam = send(&socket, &json!({"path": "missing.wav", "beam": 0}));
+    assert_eq!(bad_beam["error"]["kind"], "usage");
+
+    let wrong_language = send(&socket, &json!({"path": "missing.wav", "language": "ru"}));
+    assert_eq!(wrong_language["error"]["kind"], "language");
+
+    let missing_file = send(&socket, &json!({"path": "missing.wav"}));
+    assert_eq!(missing_file["error"]["kind"], "audio");
+
+    let directory = send(&socket, &json!({"path": dir.path().to_str().unwrap()}));
+    assert_eq!(directory["error"]["kind"], "audio");
+
+    let too_big = send(&socket, &json!({"path": big_file.to_str().unwrap()}));
+    assert_eq!(too_big["error"]["kind"], "limit");
+    assert!(
+        too_big["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("limit")
+    );
+
+    let too_long = send(&socket, &json!({"path": long_wav.to_str().unwrap()}));
+    assert_eq!(too_long["error"]["kind"], "limit");
+    assert!(
+        too_long["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("seconds")
+    );
+
+    let no_model = send(&socket, &json!({"path": short_wav.to_str().unwrap()}));
+    assert_eq!(no_model["error"]["kind"], "model", "{no_model}");
+}
+
+#[test]
+fn serve_requires_a_target() {
+    let dir = TempDir::new("usage");
+    let output = Command::new(binary())
+        .args(["serve", "--socket"])
+        .arg(dir.path().join("sock"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--language") && stderr.contains("--model"));
+}
+
+#[test]
+#[ignore = "needs downloaded models"]
+fn shares_one_model_across_concurrent_requests() {
+    let model_dir = if let Ok(dir) = std::env::var("OTOLITH_MODEL_DIR") {
+        PathBuf::from(dir)
+    } else {
+        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/otolith/models")
+    };
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fleurs");
+    let tsv = fs::read_to_string(fixtures.join("en.tsv")).unwrap();
+    let clip_name = tsv.lines().next().unwrap().split('\t').next().unwrap();
+    let clip = fixtures.join("en").join(clip_name);
+    let dir = TempDir::new("models");
+    let socket = dir.path().join("otolith.sock");
+    let mut server = Server::start(
+        &socket,
+        [
+            "--model",
+            "en-ru-uk.tzf",
+            "--model-dir",
+            model_dir.to_str().unwrap(),
+            "--idle-timeout",
+            "30",
+            "--max-jobs",
+            "2",
+            "--job-timeout",
+            "120",
+        ],
+    );
+    server.wait_ready();
+
+    let clip = clip.to_str().unwrap().to_string();
+    let requests = [
+        json!({
+            "path": clip,
+            "language": "en",
+            "beam": 2,
+            "vocabulary": ["beer"],
+        }),
+        json!({"path": clip}),
+    ];
+    let handles: Vec<_> = requests
+        .into_iter()
+        .map(|request| {
+            let socket = socket.clone();
+            thread::spawn(move || send(&socket, &request))
+        })
+        .collect();
+
+    for handle in handles {
+        let response = handle.join().unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["language"], "en");
+        let text = response["text"].as_str().unwrap().to_lowercase();
+        assert!(text.contains("beer"), "text: {text}");
+        assert!(!response["words"].as_array().unwrap().is_empty());
+        assert!(response["srt"].as_str().unwrap().starts_with("1\n00:00:"));
+        assert!(response["vtt"].as_str().unwrap().starts_with("WEBVTT\n\n"));
+    }
+}

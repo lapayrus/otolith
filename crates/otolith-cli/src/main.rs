@@ -8,6 +8,8 @@ use otolith::{
     decode_file,
 };
 
+mod serve;
+
 const EXIT_IO: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 const EXIT_AUDIO: u8 = 3;
@@ -36,6 +38,8 @@ enum Command {
     Transcribe(TranscribeArgs),
     /// Inspect and fetch pinned models
     Models(ModelsArgs),
+    /// Serve a shared local transcription process over a private Unix socket
+    Serve(ServeArgs),
 }
 
 #[derive(Args)]
@@ -69,6 +73,37 @@ enum OutputFormat {
     Srt,
     Vtt,
     Words,
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    /// Unix socket path (default: OTOLITH_SOCKET, $XDG_RUNTIME_DIR/otolith.sock or ~/.cache/otolith/otolith.sock)
+    #[arg(long, value_name = "PATH")]
+    socket: Option<PathBuf>,
+    /// Language code; selects its model and forces transcription language
+    #[arg(long, short, value_name = "CODE")]
+    language: Option<String>,
+    /// Model asset name; omit --language to detect among its languages
+    #[arg(long, value_name = "NAME")]
+    model: Option<String>,
+    /// Exit after this many seconds without a job; 0 disables idle exit
+    #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+    idle_timeout: u64,
+    /// Maximum concurrent transcription jobs
+    #[arg(long, value_name = "N", default_value_t = 2)]
+    max_jobs: usize,
+    /// Maximum input file size in bytes
+    #[arg(long, value_name = "BYTES", default_value_t = 104_857_600)]
+    max_file_bytes: u64,
+    /// Maximum decoded audio duration in seconds
+    #[arg(long, value_name = "SECONDS", default_value_t = 3_600)]
+    max_duration: u64,
+    /// Time limit for one request in seconds
+    #[arg(long, value_name = "SECONDS", default_value_t = 300)]
+    job_timeout: u64,
+    /// Number of decoding threads
+    #[arg(long, value_name = "N")]
+    threads: Option<usize>,
 }
 
 #[derive(Args)]
@@ -154,6 +189,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             ModelsCommand::List => models_list(),
             ModelsCommand::Fetch(args) => models_fetch(args.languages, &model_options),
         },
+        Command::Serve(args) => serve::serve(args, &model_options),
     }
 }
 
@@ -180,25 +216,7 @@ fn transcribe(args: TranscribeArgs, model_options: &ModelOptions) -> Result<(), 
     }
 
     let manager = model_manager(model_options)?;
-    match (&language, &model) {
-        (Some(code), None) => {
-            manager.catalog().asset_for_language(code)?;
-        }
-        (None, Some(name)) => {
-            manager.catalog().asset(name)?;
-        }
-        (Some(code), Some(name)) => {
-            let by_language = manager.catalog().asset_for_language(code)?;
-            let by_model = manager.catalog().asset(name)?;
-            if by_language.file != by_model.file && !by_model.supports_language(code) {
-                return Err(CliError::new(
-                    EXIT_LANGUAGE,
-                    format!("language {code:?} is not covered by model {name:?}"),
-                ));
-            }
-        }
-        (None, None) => unreachable!("target checked above"),
-    }
+    validate_target(&manager, language.as_deref(), model.as_deref())?;
 
     let pcm = read_audio(&input)?;
     let paths = match (&language, &model) {
@@ -224,6 +242,38 @@ fn transcribe(args: TranscribeArgs, model_options: &ModelOptions) -> Result<(), 
     let transcript = engine.transcribe(&pcm, &options)?;
     let output = render(format, &transcript)?;
     write_stdout(&output)
+}
+
+fn validate_target(
+    manager: &ModelManager,
+    language: Option<&str>,
+    model: Option<&str>,
+) -> Result<(), CliError> {
+    if language.is_none() && model.is_none() {
+        return Err(CliError::usage(
+            "specify --language <CODE> or --model <NAME>",
+        ));
+    }
+    match (language, model) {
+        (Some(code), None) => {
+            manager.catalog().asset_for_language(code)?;
+        }
+        (None, Some(name)) => {
+            manager.catalog().asset(name)?;
+        }
+        (Some(code), Some(name)) => {
+            let by_language = manager.catalog().asset_for_language(code)?;
+            let by_model = manager.catalog().asset(name)?;
+            if by_language.file != by_model.file && !by_model.supports_language(code) {
+                return Err(CliError::new(
+                    EXIT_LANGUAGE,
+                    format!("language {code:?} is not covered by model {name:?}"),
+                ));
+            }
+        }
+        (None, None) => unreachable!("target checked above"),
+    }
+    Ok(())
 }
 
 fn read_audio(input: &str) -> Result<Vec<f32>, CliError> {

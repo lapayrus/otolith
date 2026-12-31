@@ -8,7 +8,7 @@ Plan, phases, items and completion status live in the [Otolith Roadmap project](
 
 - `crates/otolith-engine/` — pinned copy of tinyasr plus our patches; `NOTICE.md` lists every change.
 - `crates/otolith/` — public Rust API crate: audio decoding, transcription results, subtitles, custom vocabulary, language detection and pinned model downloads.
-- `crates/otolith-cli/` — `otolith` binary: `transcribe` and `models` commands.
+- `crates/otolith-cli/` — `otolith` binary: `transcribe`, `models` and `serve` commands.
 - `crates/otolith-wasm/` — browser build of the engine (wasm32).
 
 ## Audio decoding
@@ -41,6 +41,32 @@ otolith transcribe - --language en --format text < fixtures/audio/sample.wav
 Models are cached in `--model-dir`, `OTOLITH_MODEL_DIR` or `~/.cache/otolith/models`. `--mirror URL` and `--source-dir DIR` select self-hosted archives, still verified against the pinned sizes and hashes.
 
 Exit codes: `0` success, `1` I/O error, `2` usage error, `3` audio error, `4` model error and `5` language error.
+
+## Server
+
+`otolith serve --language en` (or `--model en-ru-uk.tzf`) keeps one process for many requests. It listens on a private Unix socket with file mode 0600, loads the selected model once on the first request and shares it across concurrent requests. It exits when idle; `--idle-timeout 0` keeps it running for Supervisor/systemd. `--language` selects the model and forces that language, matching `transcribe`; `--model` selects a model asset and detects the language among its languages unless the request gives one. `--threads` sets decoding threads.
+
+The socket path is `--socket`, else `OTOLITH_SOCKET`, else `$XDG_RUNTIME_DIR/otolith.sock`, else `~/.cache/otolith/otolith.sock`. A stale socket left by a stopped process is replaced; a live server at the same path is refused. The socket file is removed when the server exits.
+
+Each connection sends one JSON request line and receives one JSON response line:
+
+```json
+{"path":"/path/to/audio.wav","language":"en","beam":4,"vocabulary":["Otolith"]}
+```
+
+`path` is required; `language`, `beam` and `vocabulary` are optional. A successful response includes:
+
+```json
+{"ok":true,"language":"en","text":"...","words":[{"text":"...","start":0.0,"end":0.5,"join":false}],"srt":"...","vtt":"..."}
+```
+
+Errors include a kind:
+
+```json
+{"ok":false,"error":{"kind":"usage","message":"..."}}
+```
+
+The kinds are `usage`, `audio`, `language`, `model`, `limit`, `timeout`, `io` and `internal`. Limits are `--max-jobs` concurrent jobs (default 2; extra connections wait for a slot), `--max-file-bytes` input file size (default 104857600), `--max-duration` decoded audio seconds (default 3600) and `--job-timeout` seconds per request (default 300). Requests over a size or duration limit fail with kind `limit`; a timed-out request fails with kind `timeout` and the transcription keeps running in the background, still counting toward `--max-jobs`, until it finishes.
 
 ## Development checks
 
