@@ -172,6 +172,23 @@ impl Models {
         })
     }
 
+    /// Like [`Models::load`], reading the recognizer `.tzf` on demand through
+    /// `read(offset, dst)` so the raw file is never held in memory alongside the
+    /// packed model. Used by the browser build to load tensors piece by piece.
+    pub fn load_with_reader(
+        asr_len: u64,
+        read: &dyn Fn(u64, &mut [u8]) -> bool,
+        vad: &[u8],
+    ) -> Result<Models, &'static str> {
+        Ok(Models {
+            asr: crate::model::Model::from_reader(asr_len, read)?,
+            vad: Vad::from_onnx(vad)?,
+            para: None,
+            #[cfg(feature = "std")]
+            exec: None,
+        })
+    }
+
     /// Load models directly from disk paths. The `.tzf` recognizer is streamed one tensor at a time so the full raw
     /// file is never held in RAM alongside the packed model.
     #[cfg(feature = "std")]

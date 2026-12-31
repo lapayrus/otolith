@@ -33,6 +33,10 @@ Changes from upstream, made before Phase 1 review:
   workspace; attention heads and front-end convolution blocks run serially to
   avoid multiplying large temporary buffers; temporary pool retention disabled
   while per-file workspace is measured under 10 MiB.
+- Browser model loading: added `Models::load_with_reader` / `Model::from_reader` in
+  `src/lib.rs` and `src/model.rs`, plus `otolith-wasm`'s `tinyasr_load_streamed`, so
+  the browser loads the `.tzf` tensor by tensor through a host read callback
+  instead of holding the whole raw file in wasm memory beside the packed model.
 - Formatted the copy with rustfmt and fixed lint warnings (`cargo fmt --all`,
   `cargo clippy`). Added an allow for Clippy's `needless_return` in
   `Cargo.toml` (its aarch64 kernel branches keep upstream `return`s).

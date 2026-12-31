@@ -10,6 +10,7 @@ Plan, phases, items and completion status live in the [Otolith Roadmap project](
 - `crates/otolith/` — public Rust API crate: audio decoding, transcription results, subtitles, custom vocabulary, language detection and pinned model downloads.
 - `crates/otolith-cli/` — `otolith` binary: `transcribe`, `models` and `serve` commands.
 - `crates/otolith-wasm/` — browser build of the engine (wasm32).
+- `web/` — TypeScript browser package (`otolith`): Web Worker engine, microphone/file capture, model cache and an accessible unstyled `<otolith-transcriber>` element.
 
 ## Audio decoding
 
@@ -68,6 +69,23 @@ Errors include a kind:
 
 The kinds are `usage`, `audio`, `language`, `model`, `limit`, `timeout`, `io` and `internal`. Limits are `--max-jobs` concurrent jobs (default 2; extra connections wait for a slot), `--max-file-bytes` input file size (default 104857600), `--max-duration` decoded audio seconds (default 3600) and `--job-timeout` seconds per request (default 300). Requests over a size or duration limit fail with kind `limit`; a timed-out request fails with kind `timeout` and the transcription keeps running in the background, still counting toward `--max-jobs`, until it finishes.
 
+## Browser
+
+`web/` builds the TypeScript browser package from `crates/otolith-wasm`. The engine runs in a Web Worker, which is terminated after an idle timeout so its wasm linear memory is released. Models download once per language from the pinned Hugging Face CDN revision in `models.json`, are checked against the pinned compressed size and SHA-256, cached in Cache Storage and decompressed for the worker; the `.tzf` is loaded tensor by tensor through a host read callback instead of being copied in full into wasm memory (measured linear memory for the English model: about 54 MiB instead of 89.9 MiB).
+
+```ts
+import { OtolithClient } from "otolith";
+
+const client = new OtolithClient({ idleTimeoutMs: 30_000 });
+await client.prepare("en");
+const { text } = await client.transcribeFile(file, "en");
+// or: await client.startMicrophone("en"); const transcript = await client.stopMicrophone();
+```
+
+`<otolith-transcriber language="en"></otolith-transcriber>` provides accessible, unstyled language, file and microphone controls with live partial text. Microphone and file audio are resampled to mono 16 kHz; relaxed SIMD is used in the worker when the browser supports it, falling back to SIMD128.
+
+Threads are opt-in (`threads` option or attribute): they need the threaded wasm build (`npm run build:threads`, which uses nightly Rust with `rust-src`) and a cross-origin isolated page (`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers). Keep those headers opt-in because they can break embeds.
+
 ## Releases and platforms
 
 Pushing a `v<version>` tag matching the `otolith-cli` crate version runs `.github/workflows/release.yml`, which builds and publishes a draft-then-final GitHub release with these targets:
@@ -97,7 +115,10 @@ cargo test -p otolith
 cargo test -p otolith-cli
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
 RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
+cd web && npm ci && npm run typecheck && npm test
 ```
+
+`npm test` in `web/` builds the wasm variants and bundles the package, then runs Node unit tests and Chrome browser tests against the pinned models (fetch `en-ru-uk.tzf.gz`, `silero_vad.onnx.gz` and `tinypar.tpar.gz` first). Install nightly with `rustup toolchain install nightly --component rust-src` and run `npm run build:threads` before the tests to also build and test the opt-in threaded wasm modules.
 
 Models are not committed. Fetch pinned, SHA-256-checked models into a cache directory:
 

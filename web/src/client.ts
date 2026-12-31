@@ -1,0 +1,550 @@
+import { decodeAudioFile, formatWords } from "./audio";
+import type { EngineEvent, WorkerRequest, WorkerResponse } from "./protocol";
+import type {
+  ClientOptions,
+  ClientState,
+  Transcript,
+  Word,
+  WorkerStats,
+} from "./types";
+
+const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+const MAX_PENDING_MIC_SAMPLES = 16_000 * 15;
+
+interface Pending {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+}
+
+interface OpenMic {
+  stop(): Promise<void>;
+}
+
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+async function openMicrophone(onChunk: (samples: Float32Array) => void): Promise<OpenMic> {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const context = new AudioContext();
+  try {
+    const workletUrl = new URL("./mic-worklet.js", import.meta.url);
+    await context.audioWorklet.addModule(workletUrl.href);
+    const source = context.createMediaStreamSource(stream);
+    const node = new AudioWorkletNode(context, "otolith-mic");
+    node.port.onmessage = (event: MessageEvent<Float32Array>) => onChunk(event.data);
+    source.connect(node);
+    node.connect(context.destination);
+    if (context.state === "suspended") await context.resume();
+    let stopped = false;
+    return {
+      stop: async () => {
+        if (stopped) return;
+        stopped = true;
+        node.port.onmessage = null;
+        try {
+          source.disconnect();
+        } catch {}
+        try {
+          node.disconnect();
+        } catch {}
+        for (const track of stream.getTracks()) track.stop();
+        await context.close().catch(() => {});
+      },
+    };
+  } catch (error) {
+    for (const track of stream.getTracks()) track.stop();
+    await context.close().catch(() => {});
+    throw error;
+  }
+}
+
+/**
+ * Browser transcription client. It spawns the wasm engine in a Web Worker
+ * (and terminates it after `idleTimeoutMs` without work to release memory),
+ * decodes audio in the page, and streams 16 kHz mono samples to the worker.
+ */
+export class OtolithClient {
+  private readonly options: ClientOptions;
+  private readonly beam: number;
+  private readonly threads: number;
+  private readonly idleTimeoutMs: number;
+  private readonly cacheName: string | undefined;
+
+  private worker: Worker | null = null;
+  private workerLanguage: string | null = null;
+  private workerReady = false;
+  private workerStats: WorkerStats | null = null;
+  private initPromise: Promise<WorkerStats> | null = null;
+  private initLanguage: string | null = null;
+
+  private readonly pending = new Map<number, Pending>();
+  private nextId = 1;
+
+  private mic: OpenMic | null = null;
+  private micActive = false;
+  private micReady = false;
+  private pendingMicChunks: Float32Array[] = [];
+  private pendingMicSamples = 0;
+
+  private finalWords: Word[] = [];
+  private openWords: Word[] = [];
+  private tailWords: Word[] = [];
+  private transcriptLanguage = "";
+  private state: ClientState = "idle";
+
+  private inFlight = 0;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(options: ClientOptions = {}) {
+    this.options = options;
+    this.beam = options.beam ?? 1;
+    this.threads = Math.max(1, Math.trunc(options.threads ?? 1));
+    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.cacheName = options.cacheName;
+  }
+
+  /** The current transcript, including any open partial words. */
+  get transcript(): Transcript {
+    return this.makeTranscript();
+  }
+
+  /** Load the model for `language` in the worker (from Cache Storage when cached). */
+  async prepare(language: string): Promise<WorkerStats> {
+    this.transcriptLanguage = language;
+    this.inFlight++;
+    this.clearIdleTimer();
+    this.emitState("preparing");
+    try {
+      const stats = await this.loadWorker(language);
+      this.emitState("ready");
+      return stats;
+    } catch (error) {
+      const err = asError(error);
+      this.emitState("error");
+      this.reportError(err);
+      throw err;
+    } finally {
+      this.finishOperation();
+    }
+  }
+
+  /** Start live microphone transcription. Call from a user gesture so the browser allows audio. */
+  async startMicrophone(language: string): Promise<void> {
+    if (this.micActive) throw new Error("microphone is already active");
+    this.micActive = true;
+    this.micReady = false;
+    this.pendingMicChunks = [];
+    this.pendingMicSamples = 0;
+    this.resetTranscript(language);
+    this.inFlight++;
+    this.clearIdleTimer();
+    this.emitState("preparing");
+    try {
+      // Open the microphone before awaiting the model so the AudioContext keeps the user gesture.
+      this.mic = await openMicrophone((samples) => this.onMicChunk(samples));
+      await this.loadWorker(language);
+      const id = this.nextId++;
+      const started = this.expect<boolean>(id);
+      this.worker!.postMessage({
+        type: "session-start",
+        id,
+        language,
+        beam: this.beam,
+      } satisfies WorkerRequest);
+      await started;
+      this.micReady = true;
+      const buffered = this.pendingMicChunks;
+      this.pendingMicChunks = [];
+      this.pendingMicSamples = 0;
+      for (const chunk of buffered) this.postChunk(chunk);
+      this.emitState("listening");
+    } catch (error) {
+      this.micActive = false;
+      this.micReady = false;
+      this.pendingMicChunks = [];
+      this.pendingMicSamples = 0;
+      if (this.mic) {
+        await this.mic.stop();
+        this.mic = null;
+      }
+      const err = asError(error);
+      this.emitState("error");
+      this.reportError(err);
+      throw err;
+    } finally {
+      this.finishOperation();
+    }
+  }
+
+  /** Stop the microphone and return the final transcript. */
+  async stopMicrophone(): Promise<Transcript> {
+    if (!this.micActive && !this.mic) return this.transcript;
+    const mic = this.mic;
+    this.mic = null;
+    try {
+      if (mic) await mic.stop();
+      this.pendingMicChunks = [];
+      this.pendingMicSamples = 0;
+      this.micReady = false;
+      if (this.worker && this.workerReady) {
+        const id = this.nextId++;
+        const finished = this.expect<boolean>(id);
+        this.worker.postMessage({ type: "session-stop", id } satisfies WorkerRequest);
+        await finished;
+      }
+    } finally {
+      this.micActive = false;
+      this.micReady = false;
+      this.pendingMicChunks = [];
+      this.pendingMicSamples = 0;
+      this.emitState(this.worker && this.workerReady ? "ready" : "idle");
+      this.scheduleIdle();
+    }
+    return this.transcript;
+  }
+
+  /** Decode a file at 16 kHz mono and transcribe it with the worker's full-context pass. */
+  async transcribeFile(file: Blob, language: string): Promise<Transcript> {
+    if (this.micActive || this.mic) await this.stopMicrophone();
+    this.resetTranscript(language);
+    this.inFlight++;
+    this.clearIdleTimer();
+    this.emitState("preparing");
+    try {
+      await this.loadWorker(language);
+      this.transcriptLanguage = language;
+      this.emitState("transcribing");
+      const samples = await decodeAudioFile(file);
+      if (!this.worker || !this.workerReady) throw new Error("worker is not ready");
+      const id = this.nextId++;
+      const done = this.expect<Word[]>(id);
+      this.worker.postMessage(
+        {
+          type: "transcribe-file",
+          id,
+          language,
+          beam: this.beam,
+          samples,
+        } satisfies WorkerRequest,
+        [samples.buffer],
+      );
+      const words = await done;
+      this.finalWords = words.slice();
+      this.openWords = [];
+      this.tailWords = [];
+      this.emitTranscript();
+      this.emitState("ready");
+      return this.transcript;
+    } catch (error) {
+      const err = asError(error);
+      this.emitState("error");
+      this.reportError(err);
+      throw err;
+    } finally {
+      this.finishOperation();
+    }
+  }
+
+  /** Ask the worker for its build, thread count and current linear memory size. */
+  async getStats(): Promise<WorkerStats> {
+    if (!this.worker || !this.workerReady) throw new Error("worker is not running");
+    const id = this.nextId++;
+    const response = this.expect<WorkerStats>(id);
+    this.worker.postMessage({ type: "stats", id } satisfies WorkerRequest);
+    return response;
+  }
+
+  /** Stop capture, terminate the worker and release its wasm memory. */
+  async close(): Promise<void> {
+    this.clearIdleTimer();
+    const mic = this.mic;
+    this.mic = null;
+    if (mic) await mic.stop();
+    this.micActive = false;
+    this.micReady = false;
+    this.pendingMicChunks = [];
+    this.pendingMicSamples = 0;
+    this.terminateWorker(new Error("client closed"));
+    if (this.state !== "idle") this.emitState("idle");
+  }
+
+  private async loadWorker(language: string): Promise<WorkerStats> {
+    if (this.initPromise && this.initLanguage === language) return this.initPromise;
+    if (this.initPromise) await this.initPromise.catch(() => {});
+    if (this.worker && this.workerLanguage === language && this.workerReady) {
+      return this.workerStats!;
+    }
+    if (this.worker) this.terminateWorker();
+
+    const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+    this.worker = worker;
+    this.workerLanguage = language;
+    this.workerReady = false;
+    worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+      if (this.worker === worker) this.onWorkerMessage(event.data);
+    };
+    worker.onerror = (event: ErrorEvent) => {
+      event.preventDefault();
+      if (this.worker !== worker) return;
+      const error = new Error(event.message || "worker failed");
+      this.terminateWorker(error);
+      this.emitState("error");
+      this.reportError(error);
+    };
+    worker.onmessageerror = () => {
+      if (this.worker !== worker) return;
+      const error = new Error("worker message failed");
+      this.terminateWorker(error);
+      this.emitState("error");
+      this.reportError(error);
+    };
+
+    const id = this.nextId++;
+    const ready = this.expect<WorkerStats>(id);
+    worker.postMessage({
+      type: "init",
+      id,
+      language,
+      threads: this.threads,
+      cacheName: this.cacheName,
+    } satisfies WorkerRequest);
+    const promise = ready
+      .then((stats) => {
+        if (this.worker === worker) {
+          this.workerReady = true;
+          this.workerStats = stats;
+        }
+        return stats;
+      })
+      .catch((error: unknown) => {
+        if (this.worker === worker) this.terminateWorker(asError(error));
+        throw asError(error);
+      })
+      .finally(() => {
+        if (this.initPromise === promise) {
+          this.initPromise = null;
+          this.initLanguage = null;
+        }
+      });
+    this.initPromise = promise;
+    this.initLanguage = language;
+    return promise;
+  }
+
+  private onWorkerMessage(message: WorkerResponse): void {
+    switch (message.type) {
+      case "ready": {
+        const stats: WorkerStats = {
+          language: message.language,
+          build: message.build,
+          threads: message.threads,
+          memoryBytes: message.memoryBytes,
+        };
+        this.workerStats = stats;
+        this.settle(message.id, stats);
+        break;
+      }
+      case "progress":
+        this.options.onProgress?.({
+          kind: "download",
+          asset: message.asset,
+          loaded: message.loaded,
+          total: message.total,
+          cached: message.cached,
+        });
+        break;
+      case "session-started":
+        this.settle(message.id, true);
+        break;
+      case "events":
+        this.applyEvents(message.events);
+        this.emitTranscript();
+        break;
+      case "finished":
+        this.applyEvents(message.events);
+        this.openWords = [];
+        this.tailWords = [];
+        this.emitTranscript();
+        this.settle(message.id, true);
+        break;
+      case "file-words":
+        this.finalWords = message.words.slice();
+        this.openWords = [];
+        this.tailWords = [];
+        this.emitTranscript();
+        this.options.onProgress?.({ kind: "transcribe", progress: message.progress });
+        break;
+      case "file-done":
+        this.finalWords = message.words.slice();
+        this.openWords = [];
+        this.tailWords = [];
+        this.emitTranscript();
+        this.settle(message.id, message.words.slice());
+        break;
+      case "stats": {
+        const stats: WorkerStats = {
+          language: message.language,
+          build: message.build,
+          threads: message.threads,
+          memoryBytes: message.memoryBytes,
+        };
+        this.workerStats = stats;
+        this.settle(message.id, stats);
+        break;
+      }
+      case "error": {
+        const error = new Error(message.message);
+        if (message.id !== undefined && this.pending.has(message.id)) {
+          this.settleError(message.id, error);
+        } else {
+          this.reportError(error);
+        }
+        break;
+      }
+    }
+  }
+
+  private applyEvents(events: EngineEvent[]): void {
+    for (const event of events) {
+      switch (event.type) {
+        case "commit":
+          this.finalWords.push(...event.words);
+          this.openWords = [];
+          this.tailWords = [];
+          break;
+        case "replace":
+          this.finalWords = event.words.slice();
+          this.openWords = [];
+          this.tailWords = [];
+          break;
+        case "partial":
+          this.openWords = event.open.slice();
+          this.tailWords = event.tail.slice();
+          break;
+        case "eou":
+          break;
+      }
+    }
+  }
+
+  private resetTranscript(language: string): void {
+    this.transcriptLanguage = language;
+    this.finalWords = [];
+    this.openWords = [];
+    this.tailWords = [];
+    this.emitTranscript();
+  }
+
+  private makeTranscript(): Transcript {
+    const words = [...this.finalWords, ...this.openWords, ...this.tailWords];
+    return {
+      text: formatWords(words),
+      words: words.slice(),
+      partial: this.openWords.length > 0 || this.tailWords.length > 0,
+      language: this.transcriptLanguage,
+    };
+  }
+
+  private emitTranscript(): void {
+    this.options.onTranscript?.(this.makeTranscript());
+  }
+
+  private onMicChunk(samples: Float32Array): void {
+    if (!this.micActive) return;
+    if (!this.micReady || !this.worker || !this.workerReady) {
+      this.pendingMicChunks.push(samples);
+      this.pendingMicSamples += samples.length;
+      while (this.pendingMicSamples > MAX_PENDING_MIC_SAMPLES && this.pendingMicChunks.length) {
+        const dropped = this.pendingMicChunks.shift()!;
+        this.pendingMicSamples -= dropped.length;
+      }
+      return;
+    }
+    this.postChunk(samples);
+  }
+
+  private postChunk(samples: Float32Array): void {
+    if (!this.worker) return;
+    this.worker.postMessage(
+      { type: "session-push", samples } satisfies WorkerRequest,
+      [samples.buffer],
+    );
+  }
+
+  private expect<T>(id: number): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      });
+    });
+  }
+
+  private settle(id: number, value: unknown): void {
+    const pending = this.pending.get(id);
+    if (!pending) return;
+    this.pending.delete(id);
+    pending.resolve(value);
+  }
+
+  private settleError(id: number, error: Error): void {
+    const pending = this.pending.get(id);
+    if (!pending) return;
+    this.pending.delete(id);
+    pending.reject(error);
+  }
+
+  private terminateWorker(error?: Error): void {
+    if (this.worker) {
+      this.worker.onmessage = null;
+      this.worker.onerror = null;
+      this.worker.onmessageerror = null;
+      this.worker.terminate();
+      this.worker = null;
+    }
+    this.workerReady = false;
+    this.workerLanguage = null;
+    this.workerStats = null;
+    this.initPromise = null;
+    this.initLanguage = null;
+    for (const [, pending] of this.pending) {
+      pending.reject(error ?? new Error("worker closed"));
+    }
+    this.pending.clear();
+  }
+
+  private finishOperation(): void {
+    this.inFlight = Math.max(0, this.inFlight - 1);
+    this.scheduleIdle();
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private scheduleIdle(): void {
+    this.clearIdleTimer();
+    if (this.inFlight > 0 || this.micActive) return;
+    if (!this.worker || !this.workerReady) return;
+    if (this.idleTimeoutMs <= 0) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.inFlight > 0 || this.micActive || !this.worker) return;
+      this.terminateWorker();
+      this.emitState("idle");
+    }, this.idleTimeoutMs);
+  }
+
+  private emitState(state: ClientState): void {
+    this.state = state;
+    this.options.onState?.(state);
+  }
+
+  private reportError(error: Error): void {
+    this.options.onError?.(error);
+  }
+}
