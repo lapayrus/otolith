@@ -117,17 +117,22 @@ fn truncated_audio_returns_error() {
 #[test]
 fn rejects_playlists_and_manifests() {
     let playlist = format!("#EXTM3U\n{}\n", audio_dir().join("sample.wav").display());
-    let error = decode_bytes(playlist.as_bytes()).unwrap_err();
-    assert!(matches!(error, Error::Audio(_)));
-    assert!(error.to_string().contains("playlist"), "{error}");
-
+    let padded_playlist = format!("{}\n{playlist}", " ".repeat(5000));
+    let padded_manifest = format!("{}<MPD></MPD>", " ".repeat(5000));
     let path = std::env::temp_dir().join(format!("otolith-test-{}.m3u8", std::process::id()));
-    fs::write(&path, &playlist).unwrap();
-    let result = decode_file(&path);
-    let _ = fs::remove_file(&path);
-    let error = result.unwrap_err();
-    assert!(matches!(error, Error::Audio(_)));
-    assert!(error.to_string().contains("playlist"), "{error}");
+
+    for content in [&playlist, &padded_playlist, &padded_manifest] {
+        let error = decode_bytes(content.as_bytes()).unwrap_err();
+        assert!(matches!(error, Error::Audio(_)));
+        assert!(error.to_string().contains("playlist"), "{error}");
+
+        fs::write(&path, content).unwrap();
+        let result = decode_file(&path);
+        let _ = fs::remove_file(&path);
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Audio(_)));
+        assert!(error.to_string().contains("playlist"), "{error}");
+    }
 }
 
 #[test]

@@ -272,18 +272,64 @@ fn decode_with_ffmpeg_file(path: &Path) -> Result<Option<Vec<f32>>, String> {
 }
 
 fn decode_with_ffmpeg_bytes(bytes: &[u8]) -> Result<Option<Vec<f32>>, String> {
-    check_manifest(bytes)?;
+    check_manifest_bytes(bytes)?;
     let temp = write_temp_file(bytes).map_err(|error| format!("temp file: {error}"))?;
     run_ffmpeg(&temp.path)
 }
 
 fn check_manifest_file(path: &Path) -> Result<(), String> {
-    let mut file = File::open(path).map_err(|error| format!("open input: {error}"))?;
-    let mut prefix = [0u8; 4096];
-    let read = file
-        .read(&mut prefix)
+    let file = File::open(path).map_err(|error| format!("open input: {error}"))?;
+    let head = read_manifest_prefix(std::io::BufReader::new(file))
         .map_err(|error| format!("read input: {error}"))?;
-    check_manifest(&prefix[..read])
+    check_manifest(&head)
+}
+
+fn check_manifest_bytes(bytes: &[u8]) -> Result<(), String> {
+    let head =
+        read_manifest_prefix(Cursor::new(bytes)).map_err(|error| format!("read input: {error}"))?;
+    check_manifest(&head)
+}
+
+fn read_manifest_prefix(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::with_capacity(64);
+    let mut bom = 0u8;
+    let mut byte = [0u8; 1];
+    while head.len() < 64 {
+        if reader.read(&mut byte)? == 0 {
+            if bom >= 1 {
+                head.push(0xEF);
+            }
+            if bom == 2 {
+                head.push(0xBB);
+            }
+            break;
+        }
+        let current = byte[0];
+        if bom == 1 {
+            if current == 0xBB {
+                bom = 2;
+                continue;
+            }
+            head.push(0xEF);
+            bom = 0;
+        } else if bom == 2 {
+            if current == 0xBF {
+                bom = 0;
+                continue;
+            }
+            head.extend_from_slice(&[0xEF, 0xBB]);
+            bom = 0;
+        }
+        if head.is_empty() && current.is_ascii_whitespace() {
+            continue;
+        }
+        if head.is_empty() && current == 0xEF {
+            bom = 1;
+            continue;
+        }
+        head.push(current);
+    }
+    Ok(head)
 }
 
 fn check_manifest(prefix: &[u8]) -> Result<(), String> {
@@ -480,6 +526,17 @@ mod tests {
         }
         assert!(check_manifest(b"RIFF....WAVE").is_ok());
         assert!(check_manifest(b"ID3\x04").is_ok());
+    }
+
+    #[test]
+    fn rejects_whitespace_padded_manifests() {
+        for marker in [b"<MPD></MPD>".as_slice(), b"#EXTM3U\n"] {
+            let mut padded = vec![b' '; 5000];
+            padded.extend_from_slice(marker);
+            assert!(check_manifest_bytes(&padded).is_err());
+            let head = read_manifest_prefix(Cursor::new(&padded)).unwrap();
+            assert!(check_manifest(&head).is_err());
+        }
     }
 
     #[test]
