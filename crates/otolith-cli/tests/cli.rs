@@ -72,6 +72,27 @@ fn missing_target_and_audio_have_clear_exit_codes() {
         .unwrap();
     assert_eq!(audio.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&audio.stderr).contains("audio error"));
+
+    let language = Command::new(binary())
+        .args(["transcribe", "missing.wav", "--language", "xx"])
+        .output()
+        .unwrap();
+    assert_eq!(language.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&language.stderr).contains("language error"));
+
+    let mismatch = Command::new(binary())
+        .args([
+            "transcribe",
+            "missing.wav",
+            "--language",
+            "en",
+            "--model",
+            "zh.tzf",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(mismatch.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("not covered by model"));
 }
 
 #[test]

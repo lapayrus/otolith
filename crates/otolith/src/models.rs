@@ -309,6 +309,17 @@ impl ModelManager {
     /// detection and paragraph models are cached and verified.
     pub fn engine_paths(&self, language: &str) -> Result<EnginePaths, Error> {
         let asr = self.ensure_language(language)?;
+        self.shared_engine_paths(asr)
+    }
+
+    /// Ensure an asset (by archive or file name) plus the shared VAD, language
+    /// detection and paragraph models are cached and verified.
+    pub fn engine_paths_for_asset(&self, name: &str) -> Result<EnginePaths, Error> {
+        let asr = self.ensure_asset(name)?;
+        self.shared_engine_paths(asr)
+    }
+
+    fn shared_engine_paths(&self, asr: PathBuf) -> Result<EnginePaths, Error> {
         let vad = self.ensure_asset(VAD_FILE)?;
         let language = self.ensure_asset(LID_FILE)?;
         let paragraphs = self.ensure_asset(PARAGRAPHS_FILE)?;

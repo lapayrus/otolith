@@ -4,8 +4,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use otolith::{
-    Engine, EnginePaths, Error, ModelCatalog, ModelManager, ModelSource, Options, Transcript,
-    decode_bytes, decode_file,
+    Engine, Error, ModelCatalog, ModelManager, ModelSource, Options, Transcript, decode_bytes,
+    decode_file,
 };
 
 const EXIT_IO: u8 = 1;
@@ -179,11 +179,14 @@ fn transcribe(args: TranscribeArgs, model_options: &ModelOptions) -> Result<(), 
         return Err(CliError::usage("--threads must be at least 1"));
     }
 
-    let pcm = read_audio(&input)?;
     let manager = model_manager(model_options)?;
-    let paths = match (&language, &model) {
-        (Some(code), None) => manager.engine_paths(code)?,
-        (None, Some(name)) => engine_paths_for_asset(&manager, name)?,
+    match (&language, &model) {
+        (Some(code), None) => {
+            manager.catalog().asset_for_language(code)?;
+        }
+        (None, Some(name)) => {
+            manager.catalog().asset(name)?;
+        }
         (Some(code), Some(name)) => {
             let by_language = manager.catalog().asset_for_language(code)?;
             let by_model = manager.catalog().asset(name)?;
@@ -193,8 +196,14 @@ fn transcribe(args: TranscribeArgs, model_options: &ModelOptions) -> Result<(), 
                     format!("language {code:?} is not covered by model {name:?}"),
                 ));
             }
-            engine_paths_for_asset(&manager, name)?
         }
+        (None, None) => unreachable!("target checked above"),
+    }
+
+    let pcm = read_audio(&input)?;
+    let paths = match (&language, &model) {
+        (Some(code), None) => manager.engine_paths(code)?,
+        (None, Some(name)) | (Some(_), Some(name)) => manager.engine_paths_for_asset(name)?,
         (None, None) => unreachable!("target checked above"),
     };
 
@@ -228,15 +237,6 @@ fn read_audio(input: &str) -> Result<Vec<f32>, CliError> {
     } else {
         Ok(decode_file(input)?)
     }
-}
-
-fn engine_paths_for_asset(manager: &ModelManager, name: &str) -> Result<EnginePaths, Error> {
-    Ok(EnginePaths {
-        asr: manager.ensure_asset(name)?,
-        vad: manager.ensure_asset("silero_vad.onnx.gz")?,
-        language: Some(manager.ensure_asset("tinylid.bin.gz")?),
-        paragraphs: Some(manager.ensure_asset("tinypar.tpar.gz")?),
-    })
 }
 
 fn render(format: OutputFormat, transcript: &Transcript) -> Result<String, CliError> {
