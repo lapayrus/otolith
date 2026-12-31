@@ -44,9 +44,9 @@ Exit codes: `0` success, `1` I/O error, `2` usage error, `3` audio error, `4` mo
 
 ## Server
 
-`otolith serve --language en` (or `--model en-ru-uk.tzf`) keeps one process for many requests. It listens on a private Unix socket with file mode 0600, loads the selected model once on the first request and shares it across concurrent requests. It exits when idle; `--idle-timeout 0` keeps it running for Supervisor/systemd. `--language` selects the model and forces that language, matching `transcribe`; `--model` selects a model asset and detects the language among its languages unless the request gives one. `--threads` sets decoding threads.
+`otolith serve --language en` (or `--model en-ru-uk.tzf`) keeps one process for many requests. It listens on a private Unix socket with file mode 0600 (a private named pipe on Windows), loads the selected model once on the first request and shares it across concurrent requests. It exits when idle; `--idle-timeout 0` keeps it running for Supervisor/systemd. `--language` selects the model and forces that language, matching `transcribe`; `--model` selects a model asset and detects the language among its languages unless the request gives one. `--threads` sets decoding threads.
 
-The socket path is `--socket`, else `OTOLITH_SOCKET`, else `$XDG_RUNTIME_DIR/otolith.sock`, else `~/.cache/otolith/otolith.sock`. A stale socket left by a stopped process is replaced; a live server at the same path is refused. The socket file is removed on a clean exit (idle timeout); a stale socket left by a signal or crash is replaced on the next start.
+The socket path is `--socket`, else `OTOLITH_SOCKET`, else `$XDG_RUNTIME_DIR/otolith.sock`, else `~/.cache/otolith/otolith.sock`. A stale socket left by a stopped process is replaced; a live server at the same path is refused. The socket file is removed on a clean exit (idle timeout); a stale socket left by a signal or crash is replaced on the next start. On Windows the default is `\\.\pipe\otolith-<USERNAME>`, `--socket` must be a full named pipe path (`\\.\pipe\name`), the pipe grants access only to its owner and rejects remote clients, and a live server at the same pipe name is refused.
 
 Each connection sends one JSON request line and receives one JSON response line:
 
@@ -67,6 +67,22 @@ Errors include a kind:
 ```
 
 The kinds are `usage`, `audio`, `language`, `model`, `limit`, `timeout`, `io` and `internal`. Limits are `--max-jobs` concurrent jobs (default 2; extra connections wait for a slot), `--max-file-bytes` input file size (default 104857600), `--max-duration` decoded audio seconds (default 3600) and `--job-timeout` seconds per request (default 300). Requests over a size or duration limit fail with kind `limit`; a timed-out request fails with kind `timeout` and the transcription keeps running in the background, still counting toward `--max-jobs`, until it finishes.
+
+## Releases and platforms
+
+Pushing a `v<version>` tag matching the `otolith-cli` crate version runs `.github/workflows/release.yml`, which builds and publishes a draft-then-final GitHub release with these targets:
+
+- `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (glibc 2.35)
+- `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static, for Alpine and container/server setups)
+- `x86_64-apple-darwin` and `aarch64-apple-darwin`
+- `x86_64-pc-windows-msvc`
+
+Each target is packaged as `otolith-<version>-<target>.tar.gz` (`.zip` on Windows) containing the `otolith` binary (`otolith.exe` on Windows), `LICENSE` and `README.md` at the archive root. A `SHA256SUMS` asset lists the SHA-256 of every archive, so an installer can download one asset by name, verify it, and extract the binary:
+
+```bash
+sha256sum --check SHA256SUMS --ignore-missing
+tar -xzf otolith-<version>-x86_64-unknown-linux-musl.tar.gz otolith
+```
 
 ## Development checks
 

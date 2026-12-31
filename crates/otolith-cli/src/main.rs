@@ -39,7 +39,7 @@ enum Command {
     Transcribe(TranscribeArgs),
     /// Inspect and fetch pinned models
     Models(ModelsArgs),
-    /// Serve a shared local transcription process over a private Unix socket
+    /// Serve a shared local transcription process over a private Unix socket or Windows named pipe
     Serve(ServeArgs),
 }
 
@@ -78,7 +78,7 @@ enum OutputFormat {
 
 #[derive(Args)]
 struct ServeArgs {
-    /// Unix socket path (default: OTOLITH_SOCKET, $XDG_RUNTIME_DIR/otolith.sock or ~/.cache/otolith/otolith.sock)
+    /// Local socket path (Windows: \\.\pipe\name); default: OTOLITH_SOCKET, $XDG_RUNTIME_DIR/otolith.sock, ~/.cache/otolith/otolith.sock or \\.\pipe\otolith-<user>
     #[arg(long, value_name = "PATH")]
     socket: Option<PathBuf>,
     /// Language code; selects its model and forces transcription language

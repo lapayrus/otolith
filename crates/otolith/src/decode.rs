@@ -928,9 +928,15 @@ mod tests {
 
     #[test]
     fn resolves_relative_ffmpeg_path() {
-        let path = ffmpeg_input_path(std::path::Path::new("a:b.wma")).unwrap();
+        let path = ffmpeg_input_path(std::path::Path::new("relative.wma")).unwrap();
         assert!(path.is_absolute());
-        assert_eq!(path.file_name().unwrap(), "a:b.wma");
+        assert_eq!(path.file_name().unwrap(), "relative.wma");
+        #[cfg(not(windows))]
+        {
+            let path = ffmpeg_input_path(std::path::Path::new("a:b.wma")).unwrap();
+            assert!(path.is_absolute());
+            assert_eq!(path.file_name().unwrap(), "a:b.wma");
+        }
     }
 
     #[test]

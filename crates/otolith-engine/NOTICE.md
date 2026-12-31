@@ -34,4 +34,5 @@ Changes from upstream, made before Phase 1 review:
   avoid multiplying large temporary buffers; temporary pool retention disabled
   while per-file workspace is measured under 10 MiB.
 - Formatted the copy with rustfmt and fixed lint warnings (`cargo fmt --all`,
-  `cargo clippy`).
+  `cargo clippy`). Added an allow for Clippy's `needless_return` in
+  `Cargo.toml` (its aarch64 kernel branches keep upstream `return`s).

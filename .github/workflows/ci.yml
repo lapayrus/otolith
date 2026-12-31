@@ -25,6 +25,59 @@ jobs:
       - run: cargo test -p otolith
       - run: cargo test -p otolith-cli
 
+  platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup component add clippy
+      - run: cargo test -p otolith
+      - if: ${{ !cancelled() }}
+        run: cargo test -p otolith-cli
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p otolith -p otolith-cli --all-targets -- -D warnings
+      - name: Build Windows release binary with static CRT
+        if: ${{ !cancelled() && matrix.os == 'windows-latest' }}
+        shell: bash
+        run: |
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --release --locked -p otolith-cli
+          ./target/release/otolith.exe --version
+
+  linux-musl:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - run: rustup target add ${{ matrix.target }}
+      - name: Build static musl binary
+        run: |
+          target_key=${target//-/_}
+          export "CC_${target_key}=musl-gcc"
+          cargo build --release --locked --target "${{ matrix.target }}" -p otolith-cli
+          binary="./target/${{ matrix.target }}/release/otolith"
+          "$binary" --version
+          file "$binary" | grep -q 'static'
+        env:
+          target: ${{ matrix.target }}
+
   engine:
     runs-on: ubuntu-latest
     timeout-minutes: 15
