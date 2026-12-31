@@ -274,7 +274,57 @@ fn validate_target(
         }
         (None, None) => unreachable!("target checked above"),
     }
+    if let Some(code) = language {
+        let languages = selected_languages(manager, language, model)?;
+        if resolve_language(&languages, code).is_none() {
+            return Err(CliError::new(
+                EXIT_LANGUAGE,
+                format!("language {code:?} is not supported by the selected model"),
+            ));
+        }
+    }
     Ok(())
+}
+
+pub(crate) fn selected_languages(
+    manager: &ModelManager,
+    language: Option<&str>,
+    model: Option<&str>,
+) -> Result<Vec<String>, CliError> {
+    match (language, model) {
+        (_, Some(name)) => Ok(manager.catalog().asset(name)?.languages.clone()),
+        (Some(code), None) => Ok(manager
+            .catalog()
+            .asset_for_language(code)?
+            .languages
+            .clone()),
+        (None, None) => unreachable!("target checked above"),
+    }
+}
+
+// Mirrors the engine's one-language rule: exact match first, case and `-`/`_`
+// insensitive, then a plain base code resolves to the first matching variant.
+pub(crate) fn resolve_language<'a>(languages: &'a [String], code: &str) -> Option<&'a str> {
+    let code = code.trim();
+    let same = |left: &str, right: &str| {
+        left.len() == right.len()
+            && left.bytes().zip(right.bytes()).all(|(left, right)| {
+                left.eq_ignore_ascii_case(&right)
+                    || (matches!(left, b'-' | b'_') && matches!(right, b'-' | b'_'))
+            })
+    };
+    if let Some(language) = languages.iter().find(|language| same(language, code)) {
+        return Some(language);
+    }
+    languages
+        .iter()
+        .find(|language| {
+            language
+                .split(['-', '_'])
+                .next()
+                .is_some_and(|base| same(base, code))
+        })
+        .map(String::as_str)
 }
 
 fn read_audio(input: &str) -> Result<Vec<f32>, CliError> {

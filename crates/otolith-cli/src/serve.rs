@@ -17,8 +17,8 @@ mod unix {
     use serde_json::{Value, json};
 
     use crate::{
-        CliError, EXIT_IO, EXIT_LANGUAGE, MAX_BEAM, ModelOptions, ServeArgs, model_manager,
-        validate_target,
+        CliError, EXIT_IO, MAX_BEAM, ModelOptions, ServeArgs, model_manager, resolve_language,
+        selected_languages, validate_target,
     };
 
     const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -249,23 +249,8 @@ mod unix {
 
         let manager = model_manager(model_options)?;
         validate_target(&manager, args.language.as_deref(), args.model.as_deref())?;
-        let languages = match (&args.language, &args.model) {
-            (_, Some(name)) => manager.catalog().asset(name)?.languages.clone(),
-            (Some(code), None) => manager
-                .catalog()
-                .asset_for_language(code)?
-                .languages
-                .clone(),
-            (None, None) => unreachable!("target validated above"),
-        };
-        if let Some(code) = &args.language
-            && resolve_language(&languages, code).is_none()
-        {
-            return Err(CliError::new(
-                EXIT_LANGUAGE,
-                format!("language {code:?} is not supported by the selected model"),
-            ));
-        }
+        let languages =
+            selected_languages(&manager, args.language.as_deref(), args.model.as_deref())?;
         let socket_path = match args.socket {
             Some(path) => path,
             None => default_socket_path()?,
@@ -635,31 +620,6 @@ mod unix {
                 Ok(requested.to_owned())
             }
         }
-    }
-
-    // Mirrors the engine's one-language rule: exact match first, case and `-`/`_`
-    // insensitive, then a plain base code resolves to the first matching variant.
-    fn resolve_language<'a>(languages: &'a [String], code: &str) -> Option<&'a str> {
-        let code = code.trim();
-        let same = |left: &str, right: &str| {
-            left.len() == right.len()
-                && left.bytes().zip(right.bytes()).all(|(left, right)| {
-                    left.eq_ignore_ascii_case(&right)
-                        || (matches!(left, b'-' | b'_') && matches!(right, b'-' | b'_'))
-                })
-        };
-        if let Some(language) = languages.iter().find(|language| same(language, code)) {
-            return Some(language);
-        }
-        languages
-            .iter()
-            .find(|language| {
-                language
-                    .split(['-', '_'])
-                    .next()
-                    .is_some_and(|base| same(base, code))
-            })
-            .map(String::as_str)
     }
 
     fn success_response(transcript: &Transcript) -> Value {

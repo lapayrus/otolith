@@ -125,6 +125,13 @@ fn missing_target_and_audio_have_clear_exit_codes() {
         .unwrap();
     assert_eq!(covered.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&covered.stderr).contains("audio error"));
+
+    let alias = Command::new(binary())
+        .args(["transcribe", "missing.wav", "--language", "ckb"])
+        .output()
+        .unwrap();
+    assert_eq!(alias.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&alias.stderr).contains("not supported by the selected model"));
 }
 
 #[test]

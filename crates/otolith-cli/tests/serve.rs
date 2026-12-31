@@ -180,11 +180,63 @@ fn serves_on_private_socket_and_exits_when_idle() {
     let metadata = fs::symlink_metadata(&socket).unwrap();
     assert!(metadata.file_type().is_socket());
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let lock_metadata = fs::symlink_metadata(dir.path().join(".otolith.sock.lock")).unwrap();
+    assert!(lock_metadata.file_type().is_file());
+    assert_eq!(lock_metadata.permissions().mode() & 0o777, 0o600);
 
     let status = server.wait_exit();
     let stderr = server.stderr();
     assert!(status.success(), "exit {status}: {stderr}");
     assert!(!socket.exists());
+}
+
+#[test]
+fn uses_otolith_socket_env_before_xdg_runtime_dir() {
+    let dir = TempDir::new("socket-env");
+    let env_socket = dir.path().join("env.sock");
+    let runtime = dir.path().join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    let child = Command::new(binary())
+        .args(["serve", "--language", "en", "--idle-timeout", "5"])
+        .env("OTOLITH_SOCKET", &env_socket)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut server = Server {
+        child,
+        socket: env_socket.clone(),
+    };
+    server.wait_ready();
+    assert!(!runtime.join("otolith.sock").exists());
+
+    let response = send(&env_socket, &json!({"path": "missing.wav"}));
+    assert_eq!(response["error"]["kind"], "audio", "{response}");
+}
+
+#[test]
+fn refuses_symlinked_socket_lock() {
+    let dir = TempDir::new("lock-link");
+    let socket = dir.path().join("otolith.sock");
+    let target = dir.path().join("target");
+    fs::write(&target, b"untouched").unwrap();
+    let lock = dir.path().join(".otolith.sock.lock");
+    std::os::unix::fs::symlink(&target, &lock).unwrap();
+
+    let output = Command::new(binary())
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .args(["--language", "en"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("socket lock"), "stderr: {stderr}");
+    assert!(!socket.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"untouched");
 }
 
 #[test]
