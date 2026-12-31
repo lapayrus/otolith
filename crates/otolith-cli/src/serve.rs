@@ -2,7 +2,9 @@
 mod unix {
     use std::fs::{self, File, OpenOptions, Permissions};
     use std::io::{self, BufRead, BufReader, Read, Write};
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{
+        DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+    };
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{self, RecvTimeoutError};
@@ -214,6 +216,8 @@ mod unix {
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(lock_path)
     }
 
