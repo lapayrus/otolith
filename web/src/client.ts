@@ -84,6 +84,8 @@ export class OtolithClient {
   private mic: OpenMic | null = null;
   private micActive = false;
   private micReady = false;
+  private micGeneration = 0;
+  private micStartPromise: Promise<void> | null = null;
   private pendingMicChunks: Float32Array[] = [];
   private pendingMicSamples = 0;
 
@@ -111,7 +113,9 @@ export class OtolithClient {
 
   /** Load the model for `language` in the worker (from Cache Storage when cached). */
   async prepare(language: string): Promise<WorkerStats> {
-    this.transcriptLanguage = language;
+    if (this.micActive || this.mic) {
+      throw new Error("stop the microphone before changing the model");
+    }
     this.inFlight++;
     this.clearIdleTimer();
     this.emitState("preparing");
@@ -132,6 +136,7 @@ export class OtolithClient {
   /** Start live microphone transcription. Call from a user gesture so the browser allows audio. */
   async startMicrophone(language: string): Promise<void> {
     if (this.micActive) throw new Error("microphone is already active");
+    const generation = ++this.micGeneration;
     this.micActive = true;
     this.micReady = false;
     this.pendingMicChunks = [];
@@ -140,10 +145,29 @@ export class OtolithClient {
     this.inFlight++;
     this.clearIdleTimer();
     this.emitState("preparing");
+    const promise = this.runStartMicrophone(generation, language);
+    this.micStartPromise = promise;
+    try {
+      await promise;
+    } finally {
+      if (this.micStartPromise === promise) this.micStartPromise = null;
+    }
+  }
+
+  private async runStartMicrophone(generation: number, language: string): Promise<void> {
     try {
       // Open the microphone before awaiting the model so the AudioContext keeps the user gesture.
-      this.mic = await openMicrophone((samples) => this.onMicChunk(samples));
+      const mic = await openMicrophone((samples) => this.onMicChunk(samples));
+      if (generation !== this.micGeneration) {
+        await mic.stop();
+        return;
+      }
+      this.mic = mic;
       await this.loadWorker(language);
+      if (generation !== this.micGeneration) {
+        await mic.stop();
+        return;
+      }
       const id = this.nextId++;
       const started = this.expect<boolean>(id);
       this.worker!.postMessage({
@@ -153,6 +177,10 @@ export class OtolithClient {
         beam: this.beam,
       } satisfies WorkerRequest);
       await started;
+      if (generation !== this.micGeneration) {
+        await mic.stop();
+        return;
+      }
       this.micReady = true;
       const buffered = this.pendingMicChunks;
       this.pendingMicChunks = [];
@@ -160,6 +188,12 @@ export class OtolithClient {
       for (const chunk of buffered) this.postChunk(chunk);
       this.emitState("listening");
     } catch (error) {
+      if (generation !== this.micGeneration) {
+        const mic = this.mic;
+        this.mic = null;
+        if (mic) await mic.stop().catch(() => {});
+        return;
+      }
       this.micActive = false;
       this.micReady = false;
       this.pendingMicChunks = [];
@@ -180,13 +214,18 @@ export class OtolithClient {
   /** Stop the microphone and return the final transcript. */
   async stopMicrophone(): Promise<Transcript> {
     if (!this.micActive && !this.mic) return this.transcript;
+    const pendingStart = this.micStartPromise;
+    this.micGeneration++;
+    this.micActive = false;
+    this.micReady = false;
+    this.pendingMicChunks = [];
+    this.pendingMicSamples = 0;
     const mic = this.mic;
     this.mic = null;
     try {
       if (mic) await mic.stop();
-      this.pendingMicChunks = [];
-      this.pendingMicSamples = 0;
-      this.micReady = false;
+      // If the microphone had not opened yet, wait for startup to unwind and close it.
+      if (!mic && pendingStart) await pendingStart.catch(() => {});
       if (this.worker && this.workerReady) {
         const id = this.nextId++;
         const finished = this.expect<boolean>(id);
@@ -258,9 +297,12 @@ export class OtolithClient {
   /** Stop capture, terminate the worker and release its wasm memory. */
   async close(): Promise<void> {
     this.clearIdleTimer();
+    this.micGeneration++;
+    const pendingStart = this.micStartPromise;
     const mic = this.mic;
     this.mic = null;
     if (mic) await mic.stop();
+    if (!mic && pendingStart) await pendingStart.catch(() => {});
     this.micActive = false;
     this.micReady = false;
     this.pendingMicChunks = [];

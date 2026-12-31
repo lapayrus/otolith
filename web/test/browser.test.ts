@@ -36,9 +36,29 @@ function requireModel(name: string): string {
   return file;
 }
 
-async function newContext(): Promise<{ context: BrowserContext; requests: string[] }> {
+interface ContextOptions {
+  delayModelMs?: number;
+  trackMicrophones?: boolean;
+}
+
+async function newContext(
+  options: ContextOptions = {},
+): Promise<{ context: BrowserContext; requests: string[] }> {
   const context = await browser.newContext();
   await context.grantPermissions(["microphone"], { origin: baseUrl });
+  if (options.trackMicrophones) {
+    await context.addInitScript(() => {
+      const md = navigator.mediaDevices;
+      if (!md) return;
+      const original = md.getUserMedia.bind(md);
+      globalThis.__micStreams = [];
+      md.getUserMedia = async (constraints) => {
+        const stream = await original(constraints);
+        globalThis.__micStreams.push(stream);
+        return stream;
+      };
+    });
+  }
   const requests: string[] = [];
   await context.route("https://huggingface.co/**", async (route) => {
     const url = route.request().url();
@@ -48,6 +68,9 @@ async function newContext(): Promise<{ context: BrowserContext; requests: string
     if (!fs.existsSync(file)) {
       await route.fulfill({ status: 404 });
       return;
+    }
+    if (options.delayModelMs && name.endsWith(".tzf.gz")) {
+      await new Promise((resolve) => setTimeout(resolve, options.delayModelMs));
     }
     await route.fulfill({
       status: 200,
@@ -160,6 +183,30 @@ test("accessible unstyled file transcription caches models and closes idle worke
     const transcript = await page.locator("[data-transcript]").textContent();
     assert.match(transcript ?? "", /manta/i);
 
+    // Picking the same file again must fire change and transcribe again.
+    await page.evaluate(() => {
+      const element = document.querySelector("[data-transcript]")!;
+      element.setAttribute("data-test-changes", "0");
+      new MutationObserver(() => {
+        const changes = Number(element.getAttribute("data-test-changes"));
+        element.setAttribute("data-test-changes", String(changes + 1));
+      }).observe(element, { childList: true, characterData: true, subtree: true });
+    });
+    await page.getByLabel("Audio file").setInputFiles(fixture);
+    await page.waitForFunction(
+      () => Number(document.querySelector("[data-transcript]")?.getAttribute("data-test-changes")) > 0,
+      undefined,
+      { timeout: 60_000 },
+    );
+    await waitForTranscript(page, /local beer/i);
+    await page.waitForFunction(
+      () =>
+        document.querySelector("[data-status]")?.textContent === "Ready." &&
+        !(document.querySelector("[data-file]") as HTMLInputElement).disabled,
+      undefined,
+      { timeout: 60_000 },
+    );
+
     const expected = [
       assetUrl(assetForFile("silero_vad.onnx")),
       assetUrl(assetForFile("tinypar.tpar")),
@@ -268,6 +315,73 @@ test("opt-in threads need cross-origin isolation and run when enabled", async (t
     assert.equal(result.stats.build, "relaxed");
     assert.match(result.transcript.text, /local beer/i);
     assert.match(result.transcript.text, /manta/i);
+  } finally {
+    await context.close();
+  }
+});
+
+test("stopping during microphone startup closes the stream without listening", async (t: TestContext) => {
+  const { context } = await newContext({ delayModelMs: 800, trackMicrophones: true });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+      });
+      const start = client.startMicrophone("en");
+      for (let i = 0; i < 100 && globalThis.__micStreams.length === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await client.stopMicrophone();
+      await start;
+      const tracks = globalThis.__micStreams.flatMap((stream) =>
+        stream.getTracks().map((track) => track.readyState),
+      );
+      await client.close();
+      return { states, tracks };
+    });
+    assert.ok(result.tracks.length > 0);
+    assert.ok(result.tracks.every((state) => state === "ended"), result.tracks.join(","));
+    assert.equal(result.states.includes("listening"), false, result.states.join(","));
+  } finally {
+    await context.close();
+  }
+});
+
+test("prepare rejects while a live microphone session is active", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const client = new OtolithClient({ idleTimeoutMs: 0 });
+      try {
+        await client.startMicrophone("en");
+        const before = client.transcript.language;
+        let message = "";
+        try {
+          await client.prepare("fr");
+        } catch (error) {
+          message = error instanceof Error ? error.message : String(error);
+        }
+        const after = client.transcript.language;
+        await client.stopMicrophone();
+        return { message, before, after };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.match(result.message, /stop the microphone/);
+    assert.equal(result.before, "en");
+    assert.equal(result.after, "en");
   } finally {
     await context.close();
   }

@@ -1,3 +1,4 @@
+import { readCString as decodeWasmString } from "./cstring";
 import { assetForFile, assetForLanguage, ModelCache } from "./model-cache";
 import type { ModelAsset } from "./models";
 import type { EngineEvent, WorkerRequest, WorkerResponse } from "./protocol";
@@ -5,7 +6,6 @@ import type { Word } from "./types";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 const SPIN = 2000;
 
 interface WasmExports {
@@ -105,11 +105,7 @@ function parallelFor(n: number, task: number, ctx: number): void {
 
 function readCString(ptr: number): string {
   if (!ptr || !wasmMemory) return "";
-  const bytes = new Uint8Array(wasmMemory.buffer);
-  const limit = Math.min(bytes.length, ptr + 65536);
-  let end = ptr;
-  while (end < limit && bytes[end] !== 0) end++;
-  return decoder.decode(bytes.slice(ptr, end));
+  return decodeWasmString(new Uint8Array(wasmMemory.buffer), ptr);
 }
 
 function withCString<T>(value: string, fn: (ptr: number) => T): T {

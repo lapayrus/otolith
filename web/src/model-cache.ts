@@ -78,26 +78,46 @@ export class ModelCache {
 
   async load(asset: ModelAsset, onProgress?: CacheProgress): Promise<Uint8Array> {
     const url = assetUrl(asset);
-    const cache = this.cacheStorage ? await this.cacheStorage.open(this.cacheName) : null;
+    let cache: Cache | null = null;
+    if (this.cacheStorage) {
+      try {
+        cache = await this.cacheStorage.open(this.cacheName);
+      } catch {
+        // Blocked storage is best effort: a verified download still works without the cache.
+        cache = null;
+      }
+    }
     let compressed: Uint8Array | undefined;
 
     if (cache) {
-      const hit = await cache.match(url);
+      let hit: Response | undefined;
+      try {
+        hit = await cache.match(url);
+      } catch {
+        hit = undefined;
+      }
       if (hit) {
-        const bytes = new Uint8Array(await hit.arrayBuffer());
-        if (bytes.length !== asset.compressed_size) {
-          throw new Error(
-            `cached model ${asset.gzip}: size ${bytes.length} does not match pinned ${asset.compressed_size}; refusing tampered or corrupt model`,
-          );
+        let bytes: Uint8Array | undefined;
+        try {
+          bytes = new Uint8Array(await hit.arrayBuffer());
+        } catch {
+          bytes = undefined;
         }
-        const digest = await sha256Hex(bytes);
-        if (digest !== asset.sha256) {
-          throw new Error(
-            `cached model ${asset.gzip}: SHA-256 ${digest} does not match pinned ${asset.sha256}; refusing tampered or corrupt model`,
-          );
+        if (bytes) {
+          if (bytes.length !== asset.compressed_size) {
+            throw new Error(
+              `cached model ${asset.gzip}: size ${bytes.length} does not match pinned ${asset.compressed_size}; refusing tampered or corrupt model`,
+            );
+          }
+          const digest = await sha256Hex(bytes);
+          if (digest !== asset.sha256) {
+            throw new Error(
+              `cached model ${asset.gzip}: SHA-256 ${digest} does not match pinned ${asset.sha256}; refusing tampered or corrupt model`,
+            );
+          }
+          onProgress?.(asset.compressed_size, asset.compressed_size, true);
+          compressed = bytes;
         }
-        onProgress?.(asset.compressed_size, asset.compressed_size, true);
-        compressed = bytes;
       }
     }
 
@@ -123,12 +143,16 @@ export class ModelCache {
       }
       onProgress?.(asset.compressed_size, asset.compressed_size, false);
       if (cache) {
-        await cache.put(
-          url,
-          new Response(compressed as unknown as BodyInit, {
-            headers: { "content-type": "application/gzip" },
-          }),
-        );
+        try {
+          await cache.put(
+            url,
+            new Response(compressed as unknown as BodyInit, {
+              headers: { "content-type": "application/gzip" },
+            }),
+          );
+        } catch {
+          // Full or blocked Cache Storage is best effort; the verified bytes are used anyway.
+        }
       }
     }
 

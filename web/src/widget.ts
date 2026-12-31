@@ -122,6 +122,7 @@ export class OtolithTranscriberElement extends HTMLElementBase {
     });
     fileInput.addEventListener("change", () => {
       const file = fileInput.files?.[0];
+      fileInput.value = "";
       if (file) void this.transcribeFile(file);
     });
   }

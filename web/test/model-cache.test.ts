@@ -108,3 +108,33 @@ test("tampered downloaded and cached models are refused", async () => {
   storage.cache.entries.set(key, responseFor(corrupted));
   await assert.rejects(good.load(asset), /cached model/);
 });
+
+test("blocked or full Cache Storage falls back to the verified download", async () => {
+  const { asset, gzip } = await pinnedAsset("recognizer");
+  const blockedOpen = {
+    open: async () => {
+      throw new Error("SecurityError: storage blocked");
+    },
+  } as unknown as CacheStorage;
+  const blocked = new ModelCache({
+    cacheStorage: blockedOpen,
+    fetcher: (async () => responseFor(gzip)) as typeof fetch,
+  });
+  assert.equal(new TextDecoder().decode(await blocked.load(asset)), "recognizer");
+
+  const failingCache = {
+    async match() {
+      throw new Error("storage read failed");
+    },
+    async put() {
+      throw new Error("QuotaExceededError");
+    },
+  };
+  const full = new ModelCache({
+    cacheStorage: {
+      open: async () => failingCache,
+    } as unknown as CacheStorage,
+    fetcher: (async () => responseFor(gzip)) as typeof fetch,
+  });
+  assert.equal(new TextDecoder().decode(await full.load(asset)), "recognizer");
+});
