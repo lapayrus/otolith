@@ -58,6 +58,7 @@ let wasmMemory: WebAssembly.Memory | null = null;
 let hostModel: Uint8Array | null = null;
 let modelsPtr = 0;
 let sessionPtr = 0;
+let sessionToken = 0;
 let currentLanguage: string | null = null;
 let build: "simd" | "relaxed" = "simd";
 let threads = 1;
@@ -158,6 +159,7 @@ function disposeEngine(): void {
     if (modelsPtr) currentWasm.tinyasr_free(modelsPtr);
   }
   sessionPtr = 0;
+  sessionToken = 0;
   modelsPtr = 0;
   for (const helper of helpers) helper.terminate();
   helpers = [];
@@ -333,7 +335,8 @@ async function initModels(
     const asrAsset = assetForLanguage(language);
     const vadAsset = assetForFile("silero_vad.onnx");
     const paraAsset = assetForFile("tinypar.tpar");
-    await instantiate(Math.max(1, Math.trunc(requestedThreads)));
+    const requested = Number.isFinite(requestedThreads) ? Math.trunc(requestedThreads) : 1;
+    await instantiate(Math.max(1, Math.min(16, requested)));
     const cache = new ModelCache({ cacheName });
     const vadBytes = await loadModelWithProgress(cache, vadAsset);
     const paraBytes = await loadModelWithProgress(cache, paraAsset);
@@ -405,6 +408,7 @@ function startSession(language: string, beam: number): void {
   if (sessionPtr) {
     wasm.tinyasr_session_free(sessionPtr);
     sessionPtr = 0;
+    sessionToken = 0;
   }
   const b = Math.max(1, Math.min(32, Math.trunc(beam) || 1));
   withCString(language, (langPtr) => {
@@ -430,28 +434,34 @@ function startSession(language: string, beam: number): void {
   });
 }
 
-function pushSession(samples: Float32Array): void {
-  if (!wasm || !sessionPtr || samples.length === 0) return;
+function pushSession(sessionId: number, samples: Float32Array): void {
+  if (!wasm || !sessionPtr || sessionId !== sessionToken || samples.length === 0) return;
   withSamples(samples, (ptr) => {
     const events = parseEvents(wasm!.tinyasr_session_push(sessionPtr, ptr, samples.length));
-    if (events.length) post({ type: "events", events });
+    if (events.length) post({ type: "events", sessionId, events });
   });
 }
 
-function stopSession(id: number): void {
+function stopSession(id: number, sessionId: number): void {
+  if (sessionId !== sessionToken) {
+    post({ type: "finished", id, sessionId, events: [] });
+    return;
+  }
   if (!wasm || !sessionPtr) {
-    post({ type: "finished", id, events: [] });
+    sessionToken = 0;
+    post({ type: "finished", id, sessionId, events: [] });
     return;
   }
   const session = sessionPtr;
   sessionPtr = 0;
+  sessionToken = 0;
   let events: EngineEvent[] = [];
   try {
     events = parseEvents(wasm.tinyasr_session_finish(session));
   } finally {
     wasm.tinyasr_session_free(session);
   }
-  post({ type: "finished", id, events });
+  post({ type: "finished", id, sessionId, events });
 }
 
 function transcribeFile(id: number, language: string, beam: number, samples: Float32Array): void {
@@ -526,16 +536,18 @@ scope.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       }
       case "session-start": {
         startSession(message.language, message.beam);
+        sessionToken = message.id;
         post({ type: "session-started", id: message.id });
         break;
       }
       case "session-push": {
         try {
-          pushSession(message.samples);
+          pushSession(message.sessionId, message.samples);
         } catch (error) {
           if (wasm && sessionPtr) {
             const session = sessionPtr;
             sessionPtr = 0;
+            sessionToken = 0;
             try {
               wasm.tinyasr_session_free(session);
             } catch {}
@@ -545,7 +557,7 @@ scope.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
         break;
       }
       case "session-stop": {
-        stopSession(message.id);
+        stopSession(message.id, message.sessionId);
         break;
       }
       case "transcribe-file": {

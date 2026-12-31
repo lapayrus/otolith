@@ -87,6 +87,8 @@ export class OtolithClient {
   private micReady = false;
   private micGeneration = 0;
   private micStartPromise: Promise<void> | null = null;
+  private micStopPromise: Promise<Transcript> | null = null;
+  private micSessionId: number | null = null;
   private pendingMicChunks: Float32Array[] = [];
   private pendingMicSamples = 0;
 
@@ -103,7 +105,9 @@ export class OtolithClient {
   constructor(options: ClientOptions = {}) {
     this.options = options;
     this.beam = options.beam ?? 1;
-    this.threads = Math.max(1, Math.trunc(options.threads ?? 1));
+    const requestedThreads = options.threads ?? 1;
+    const finiteThreads = Number.isFinite(requestedThreads) ? Math.trunc(requestedThreads) : 1;
+    this.threads = Math.max(1, Math.min(16, finiteThreads));
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.maxFileSeconds = options.maxFileSeconds ?? DEFAULT_MAX_FILE_SECONDS;
     this.cacheName = options.cacheName;
@@ -116,6 +120,13 @@ export class OtolithClient {
 
   /** Load the model for `language` in the worker (from Cache Storage when cached). */
   async prepare(language: string): Promise<WorkerStats> {
+    if (this.micActive || this.mic) {
+      throw new Error("stop the microphone before changing the model");
+    }
+    if (this.transcribingFile) {
+      throw new Error("wait for the file transcription to finish before changing the model");
+    }
+    if (this.micStopPromise) await this.micStopPromise.catch(() => {});
     if (this.micActive || this.mic) {
       throw new Error("stop the microphone before changing the model");
     }
@@ -145,9 +156,15 @@ export class OtolithClient {
     if (this.transcribingFile) {
       throw new Error("wait for the file transcription to finish before starting the microphone");
     }
+    if (this.micStopPromise) await this.micStopPromise.catch(() => {});
+    if (this.micActive) throw new Error("microphone is already active");
+    if (this.transcribingFile) {
+      throw new Error("wait for the file transcription to finish before starting the microphone");
+    }
     const generation = ++this.micGeneration;
     this.micActive = true;
     this.micReady = false;
+    this.micSessionId = null;
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
     this.resetTranscript(language);
@@ -187,6 +204,7 @@ export class OtolithClient {
         return;
       }
       const id = this.nextId++;
+      this.micSessionId = id;
       const started = this.expect<boolean>(id);
       this.worker!.postMessage({
         type: "session-start",
@@ -225,9 +243,20 @@ export class OtolithClient {
   }
 
   /** Stop the microphone and return the final transcript. */
-  async stopMicrophone(): Promise<Transcript> {
-    if (!this.micActive && !this.mic) return this.transcript;
+  stopMicrophone(): Promise<Transcript> {
+    if (this.micStopPromise) return this.micStopPromise;
+    if (!this.micActive && !this.mic) return Promise.resolve(this.transcript);
+    const promise = this.doStopMicrophone();
+    const tracked = promise.finally(() => {
+      if (this.micStopPromise === tracked) this.micStopPromise = null;
+    });
+    this.micStopPromise = tracked;
+    return tracked;
+  }
+
+  private async doStopMicrophone(): Promise<Transcript> {
     const generation = ++this.micGeneration;
+    const sessionId = this.micSessionId;
     const pendingStart = this.micStartPromise;
     const mic = this.mic;
     this.mic = null;
@@ -244,7 +273,11 @@ export class OtolithClient {
       if (this.worker && this.workerReady) {
         const id = this.nextId++;
         const finished = this.expect<boolean>(id);
-        this.worker.postMessage({ type: "session-stop", id } satisfies WorkerRequest);
+        this.worker.postMessage({
+          type: "session-stop",
+          id,
+          sessionId: sessionId ?? 0,
+        } satisfies WorkerRequest);
         try {
           await finished;
         } catch (error) {
@@ -261,7 +294,8 @@ export class OtolithClient {
         this.micReady = false;
         this.pendingMicChunks = [];
         this.pendingMicSamples = 0;
-        if (this.state !== "error") {
+        this.micSessionId = null;
+        if (this.inFlight === 0 && this.state !== "error") {
           this.emitState(this.worker && this.workerReady ? "ready" : "idle");
         }
         this.scheduleIdle();
@@ -273,41 +307,44 @@ export class OtolithClient {
   /** Decode a file at 16 kHz mono and transcribe it with the worker's full-context pass. */
   async transcribeFile(file: Blob, language: string): Promise<Transcript> {
     if (this.transcribingFile) throw new Error("a file is already being transcribed");
-    if (this.micActive || this.mic) await this.stopMicrophone();
     this.transcribingFile = true;
-    this.resetTranscript(language);
-    this.inFlight++;
-    this.clearIdleTimer();
-    this.emitState("preparing");
     try {
-      await this.loadWorker(language);
-      this.transcriptLanguage = language;
-      this.emitState("transcribing");
-      const samples = await decodeAudioFile(file, this.maxFileSeconds);
-      if (!this.worker || !this.workerReady) throw new Error("worker is not ready");
-      const id = this.nextId++;
-      const done = this.expect<Word[]>(id);
-      this.worker.postMessage(
-        {
-          type: "transcribe-file",
-          id,
-          language,
-          beam: this.beam,
-          samples,
-        } satisfies WorkerRequest,
-        [samples.buffer],
-      );
-      await done;
-      this.emitState("ready");
-      return this.transcript;
-    } catch (error) {
-      const err = asError(error);
-      this.emitState("error");
-      this.reportError(err);
-      throw err;
+      if (this.micActive || this.mic || this.micStopPromise) await this.stopMicrophone();
+      this.resetTranscript(language);
+      this.inFlight++;
+      this.clearIdleTimer();
+      this.emitState("preparing");
+      try {
+        await this.loadWorker(language);
+        this.transcriptLanguage = language;
+        this.emitState("transcribing");
+        const samples = await decodeAudioFile(file, this.maxFileSeconds);
+        if (!this.worker || !this.workerReady) throw new Error("worker is not ready");
+        const id = this.nextId++;
+        const done = this.expect<Word[]>(id);
+        this.worker.postMessage(
+          {
+            type: "transcribe-file",
+            id,
+            language,
+            beam: this.beam,
+            samples,
+          } satisfies WorkerRequest,
+          [samples.buffer],
+        );
+        await done;
+        this.emitState("ready");
+        return this.transcript;
+      } catch (error) {
+        const err = asError(error);
+        this.emitState("error");
+        this.reportError(err);
+        throw err;
+      } finally {
+        this.finishOperation();
+      }
     } finally {
       this.transcribingFile = false;
-      this.finishOperation();
     }
   }
 
@@ -335,6 +372,7 @@ export class OtolithClient {
     this.mic = null;
     this.micActive = false;
     this.micReady = false;
+    this.micSessionId = null;
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
     this.terminateWorker(new Error("client closed"));
@@ -362,16 +400,20 @@ export class OtolithClient {
       event.preventDefault();
       if (this.worker !== worker) return;
       const error = new Error(event.message || "worker failed");
-      this.terminateWorker(error);
-      this.emitState("error");
-      this.reportError(error);
+      if (this.pending.size === 0) {
+        this.handleFatalError(error);
+      } else {
+        this.terminateWorker(error);
+      }
     };
     worker.onmessageerror = () => {
       if (this.worker !== worker) return;
       const error = new Error("worker message failed");
-      this.terminateWorker(error);
-      this.emitState("error");
-      this.reportError(error);
+      if (this.pending.size === 0) {
+        this.handleFatalError(error);
+      } else {
+        this.terminateWorker(error);
+      }
     };
 
     const id = this.nextId++;
@@ -432,14 +474,18 @@ export class OtolithClient {
         this.settle(message.id, true);
         break;
       case "events":
-        this.applyEvents(message.events);
-        this.emitTranscript();
+        if (message.sessionId === this.micSessionId) {
+          this.applyEvents(message.events);
+          this.emitTranscript();
+        }
         break;
       case "finished":
-        this.applyEvents(message.events);
-        this.openWords = [];
-        this.tailWords = [];
-        this.emitTranscript();
+        if (message.sessionId === this.micSessionId) {
+          this.applyEvents(message.events);
+          this.openWords = [];
+          this.tailWords = [];
+          this.emitTranscript();
+        }
         this.settle(message.id, true);
         break;
       case "file-words":
@@ -486,6 +532,7 @@ export class OtolithClient {
     this.micGeneration++;
     this.micActive = false;
     this.micReady = false;
+    this.micSessionId = null;
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
     if (mic) void mic.stop().catch(() => {});
@@ -554,9 +601,9 @@ export class OtolithClient {
   }
 
   private postChunk(samples: Float32Array): void {
-    if (!this.worker) return;
+    if (!this.worker || this.micSessionId === null) return;
     this.worker.postMessage(
-      { type: "session-push", samples } satisfies WorkerRequest,
+      { type: "session-push", sessionId: this.micSessionId, samples } satisfies WorkerRequest,
       [samples.buffer],
     );
   }

@@ -9,8 +9,8 @@ export type EngineEvent =
 export type WorkerRequest =
   | { type: "init"; id: number; language: string; threads: number; cacheName?: string }
   | { type: "session-start"; id: number; language: string; beam: number }
-  | { type: "session-push"; samples: Float32Array }
-  | { type: "session-stop"; id: number }
+  | { type: "session-push"; sessionId: number; samples: Float32Array }
+  | { type: "session-stop"; id: number; sessionId: number }
   | { type: "transcribe-file"; id: number; language: string; beam: number; samples: Float32Array }
   | { type: "stats"; id: number };
 
@@ -24,8 +24,8 @@ export type WorkerResponse =
       memoryBytes: number;
     }
   | { type: "session-started"; id: number }
-  | { type: "events"; events: EngineEvent[] }
-  | { type: "finished"; id: number; events: EngineEvent[] }
+  | { type: "events"; sessionId: number; events: EngineEvent[] }
+  | { type: "finished"; id: number; sessionId: number; events: EngineEvent[] }
   | { type: "file-words"; id: number; words: Word[]; progress: number }
   | { type: "file-done"; id: number; words: Word[] }
   | {

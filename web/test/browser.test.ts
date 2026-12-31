@@ -526,6 +526,191 @@ test("prepare rejects while a file transcription is active", async (t: TestConte
   }
 });
 
+test("old session events queued during a restart are ignored", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        static instance: FakeWorker | null = null;
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        pushes = 0;
+        pendingOldEvents: unknown[] = [];
+        constructor() {
+          FakeWorker.instance = this;
+        }
+        postMessage(message: { type: string; id?: number; sessionId?: number; language?: string }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "session-start") {
+            for (const event of this.pendingOldEvents) send(event);
+            this.pendingOldEvents = [];
+            send({ type: "session-started", id: message.id });
+          } else if (message.type === "session-push") {
+            this.pushes++;
+            this.pendingOldEvents.push({
+              type: "events",
+              sessionId: message.sessionId,
+              events: [{ type: "commit", words: [{ text: "OLD", start: 0, end: 1 }] }],
+            });
+          } else if (message.type === "session-stop") {
+            send({ type: "finished", id: message.id, sessionId: message.sessionId, events: [] });
+          } else if (message.type === "stats") {
+            send({
+              type: "stats",
+              id: message.id,
+              language: "en",
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const client = new OtolithClient({ idleTimeoutMs: 0 });
+      try {
+        await client.startMicrophone("en");
+        for (let i = 0; i < 100 && (FakeWorker.instance?.pushes ?? 0) === 0; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const stop = client.stopMicrophone();
+        const start = client.startMicrophone("en");
+        await Promise.all([stop, start]);
+        return { text: client.transcript.text, pushes: FakeWorker.instance?.pushes ?? 0 };
+      } finally {
+        await client.stopMicrophone();
+        await client.close();
+      }
+    });
+    assert.ok(result.pushes > 0, "old session pushed audio");
+    assert.equal(result.text.includes("OLD"), false, result.text);
+  } finally {
+    await context.close();
+  }
+});
+
+test("two overlapping file transcriptions while microphone is live reject one", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const client = new OtolithClient({ idleTimeoutMs: 0 });
+      try {
+        await client.startMicrophone("en");
+        const blob = await (await fetch("/fixture.wav")).blob();
+        const first = client.transcribeFile(blob, "en");
+        const second = client.transcribeFile(blob, "en");
+        const settled = await Promise.allSettled([first, second]);
+        const rejected = settled.find((item) => item.status === "rejected");
+        const fulfilled = settled.find((item) => item.status === "fulfilled");
+        return {
+          reason:
+            rejected && rejected.status === "rejected"
+              ? rejected.reason instanceof Error
+                ? rejected.reason.message
+                : String(rejected.reason)
+              : "",
+          text: fulfilled && fulfilled.status === "fulfilled" ? fulfilled.value.text : "",
+        };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.match(result.reason, /already being transcribed/);
+    assert.match(result.text, /local beer/i);
+  } finally {
+    await context.close();
+  }
+});
+
+test("prepare waits for a pending microphone stop before changing the model", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+      });
+      try {
+        await client.startMicrophone("en");
+        const stop = client.stopMicrophone();
+        const prepared = client.prepare("ru");
+        const [, stats] = await Promise.all([stop, prepared]);
+        const lastPreparing = states.lastIndexOf("preparing");
+        return { tail: states.slice(lastPreparing), language: stats.language };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.deepEqual(result.tail, ["preparing", "ready"]);
+    assert.equal(result.language, "ru");
+  } finally {
+    await context.close();
+  }
+});
+
+test("a failing worker script reports one error", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    await context.route("**/worker.js", async (route) => {
+      await route.fulfill({ status: 404 });
+    });
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
+      });
+      let message = "";
+      try {
+        await client.prepare("en");
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+      }
+      const errorStates = states.filter((state) => state === "error").length;
+      await client.close();
+      return { errors, message, errorStates };
+    });
+    assert.equal(result.errors.length, 1, JSON.stringify(result.errors));
+    assert.equal(result.errorStates, 1, result.message);
+    assert.match(result.message, /worker|failed/i);
+  } finally {
+    await context.close();
+  }
+});
+
 test("stop followed immediately by start keeps the new microphone live", async (t: TestContext) => {
   const { context } = await newContext({ trackMicrophones: true });
   try {
