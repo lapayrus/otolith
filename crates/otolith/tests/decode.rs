@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use otolith::{Error, decode_bytes, decode_file};
+use otolith::{Error, decode_bytes, decode_file, decode_file_with_limit};
 
 const FORMATS: [&str; 8] = ["wav", "mp3", "m4a", "flac", "ogg", "opus", "webm", "mp4"];
 const EXPECTED_SAMPLES: usize = 24_000; // 1.5 s at 16 kHz
@@ -165,6 +165,28 @@ fn decodes_webm_without_declared_duration() {
     let samples = decode_file(dir.join("sample-no-duration.webm")).unwrap();
     assert!(samples.len() > 23_000, "{} samples", samples.len());
     assert!(correlation(&wav, &samples) > 0.99, "misaligned");
+}
+
+#[test]
+fn rejects_audio_over_sample_limit() {
+    let path = audio_dir().join("sample.wav");
+    let error = decode_file_with_limit(&path, 20_000).unwrap_err();
+    assert!(matches!(error, Error::Limit(_)), "{error}");
+    assert!(error.to_string().contains("seconds"), "{error}");
+    assert_eq!(
+        decode_file_with_limit(&path, EXPECTED_SAMPLES)
+            .unwrap()
+            .len(),
+        EXPECTED_SAMPLES
+    );
+
+    let error = decode_file_with_limit(audio_dir().join("sample.mp3"), 20_000).unwrap_err();
+    assert!(matches!(error, Error::Limit(_)), "{error}");
+
+    if ffmpeg_installed() {
+        let error = decode_file_with_limit(audio_dir().join("sample.wma"), 20_000).unwrap_err();
+        assert!(matches!(error, Error::Limit(_)), "{error}");
+    }
 }
 
 #[test]

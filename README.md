@@ -13,7 +13,7 @@ Plan, phases, items and completion status live in the [Otolith Roadmap project](
 
 ## Audio decoding
 
-`otolith::decode_file` and `otolith::decode_bytes` decode MP3, AAC-LC (MP4/M4A), FLAC, WAV, OGG/Vorbis and WebM/Opus to mono 16 kHz `f32` samples for `Engine::transcribe`.
+`otolith::decode_file` and `otolith::decode_bytes` decode MP3, AAC-LC (MP4/M4A), FLAC, WAV, OGG/Vorbis and WebM/Opus to mono 16 kHz `f32` samples for `Engine::transcribe`. `decode_file_with_limit` caps the decoded length and returns `Error::Limit` without buffering past the cap.
 
 Opus uses the pure-Rust `symphonia-opus` decoder, which plugs into Symphonia's Ogg, WebM and MP4 demuxers and matched libopus within 1e-6 on our fixture at about the same speed. On that 1.5 s stereo clip, the alternative pure-Rust `opus-decoder` crate also matched libopus (~2e-5 max error) but decoded ~220x slower, while libopus itself requires the system library. Other formats are passed to `ffmpeg` when it is installed and on `PATH`.
 
@@ -36,7 +36,7 @@ otolith transcribe fixtures/audio/sample.wav --language en --format srt
 otolith transcribe - --language en --format text < fixtures/audio/sample.wav
 ```
 
-`transcribe` accepts a local file path or `-` for standard input. `--language` selects its model and forces that language; `--model` selects a model asset directly and, without `--language`, detects the language among the model's languages. Output formats are `text` (default), `srt`, `vtt` and `words`; `words` prints JSON with the detected language and each word's `text`, `start`, `end` and `join`. Custom vocabulary phrases can be repeated with `--vocabulary <PHRASE>`, and `--beam` and `--threads` control decoding.
+`transcribe` accepts a local file path or `-` for standard input. `--language` selects its model and forces that language; `--model` selects a model asset directly and, without `--language`, detects the language among the model's languages. Output formats are `text` (default), `srt`, `vtt` and `words`; `words` prints JSON with the detected language and each word's `text`, `start`, `end` and `join`. Custom vocabulary phrases can be repeated with `--vocabulary <PHRASE>`, and `--beam` (1 to 32) and `--threads` control decoding.
 
 Models are cached in `--model-dir`, `OTOLITH_MODEL_DIR` or `~/.cache/otolith/models`. `--mirror URL` and `--source-dir DIR` select self-hosted archives, still verified against the pinned sizes and hashes.
 
@@ -54,7 +54,7 @@ Each connection sends one JSON request line and receives one JSON response line:
 {"path":"/path/to/audio.wav","language":"en","beam":4,"vocabulary":["Otolith"]}
 ```
 
-`path` is required; `language`, `beam` and `vocabulary` are optional. A successful response includes:
+`path` is required; `language`, `beam` (1 to 32) and `vocabulary` are optional. A successful response includes:
 
 ```json
 {"ok":true,"language":"en","text":"...","words":[{"text":"...","start":0.0,"end":0.5,"join":false}],"srt":"...","vtt":"..."}

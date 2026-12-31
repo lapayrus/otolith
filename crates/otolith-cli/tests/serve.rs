@@ -2,7 +2,8 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -231,6 +232,9 @@ fn rejects_bad_requests_and_enforces_limits() {
     let bad_beam = send(&socket, &json!({"path": "missing.wav", "beam": 0}));
     assert_eq!(bad_beam["error"]["kind"], "usage");
 
+    let wide_beam = send(&socket, &json!({"path": "missing.wav", "beam": 33}));
+    assert_eq!(wide_beam["error"]["kind"], "usage");
+
     let wrong_language = send(&socket, &json!({"path": "missing.wav", "language": "ru"}));
     assert_eq!(wrong_language["error"]["kind"], "language");
 
@@ -260,6 +264,112 @@ fn rejects_bad_requests_and_enforces_limits() {
 
     let no_model = send(&socket, &json!({"path": short_wav.to_str().unwrap()}));
     assert_eq!(no_model["error"]["kind"], "model", "{no_model}");
+}
+
+#[test]
+fn waits_for_a_free_job_slot() {
+    let dir = TempDir::new("slots");
+    let socket = dir.path().join("otolith.sock");
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let cache = dir.path().join("cache");
+    let mut server = Server::start(
+        &socket,
+        [
+            "--language",
+            "en",
+            "--model-dir",
+            cache.to_str().unwrap(),
+            "--source-dir",
+            source.to_str().unwrap(),
+            "--idle-timeout",
+            "10",
+            "--max-jobs",
+            "1",
+        ],
+    );
+    server.wait_ready();
+
+    let first = UnixStream::connect(&socket).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    let mut second = UnixStream::connect(&socket).unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    second.write_all(b"{\"path\":\"missing.wav\"}\n").unwrap();
+    second.flush().unwrap();
+    let mut byte = [0u8; 1];
+    let error = second.read(&mut byte).unwrap_err();
+    assert!(
+        matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ),
+        "{error}"
+    );
+
+    drop(first);
+    second
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut response = String::new();
+    BufReader::new(second).read_line(&mut response).unwrap();
+    let value: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["kind"], "audio");
+}
+
+#[test]
+fn times_out_a_slow_job_and_keeps_its_slot() {
+    let dir = TempDir::new("timeout");
+    let socket = dir.path().join("otolith.sock");
+    let cache = dir.path().join("cache");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mirror = format!("http://{}/", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        if let Ok((_stream, _)) = listener.accept() {
+            thread::sleep(Duration::from_secs(5));
+        }
+    });
+    let short_wav = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/sample.wav");
+    let mut server = Server::start(
+        &socket,
+        [
+            "--language",
+            "en",
+            "--mirror",
+            mirror.as_str(),
+            "--model-dir",
+            cache.to_str().unwrap(),
+            "--idle-timeout",
+            "10",
+            "--max-jobs",
+            "1",
+            "--job-timeout",
+            "1",
+        ],
+    );
+    server.wait_ready();
+
+    let response = send(&socket, &json!({"path": short_wav.to_str().unwrap()}));
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["kind"], "timeout", "{response}");
+
+    let mut second = UnixStream::connect(&socket).unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    second.write_all(b"{\"path\":\"missing.wav\"}\n").unwrap();
+    second.flush().unwrap();
+    let mut byte = [0u8; 1];
+    let error = second.read(&mut byte).unwrap_err();
+    assert!(
+        matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ),
+        "timed-out job released its slot early: {error}"
+    );
 }
 
 #[test]

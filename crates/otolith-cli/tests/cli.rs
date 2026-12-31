@@ -34,6 +34,24 @@ impl Drop for TempDir {
 }
 
 #[test]
+fn beam_above_cap_is_usage_error() {
+    let output = Command::new(binary())
+        .args([
+            "transcribe",
+            "missing.wav",
+            "--language",
+            "en",
+            "--beam",
+            "33",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("at most"), "stderr: {stderr}");
+}
+
+#[test]
 fn models_list_prints_pinned_catalog() {
     let output = Command::new(binary())
         .args(["models", "list"])

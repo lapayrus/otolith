@@ -16,7 +16,7 @@ mod models;
 mod result;
 mod subtitles;
 
-pub use decode::{decode_bytes, decode_file};
+pub use decode::{decode_bytes, decode_file, decode_file_with_limit};
 pub use engine::{DetectedLanguage, Engine, EngineFiles, EnginePaths, Options};
 pub use error::Error;
 pub use models::{ModelAsset, ModelCatalog, ModelManager, ModelSource};

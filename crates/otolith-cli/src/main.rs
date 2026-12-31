@@ -15,6 +15,7 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_AUDIO: u8 = 3;
 const EXIT_MODEL: u8 = 4;
 const EXIT_LANGUAGE: u8 = 5;
+const MAX_BEAM: usize = 32;
 
 #[derive(Parser)]
 #[command(name = "otolith", version, about = "Private speech-to-text")]
@@ -159,7 +160,7 @@ impl CliError {
 impl From<Error> for CliError {
     fn from(error: Error) -> Self {
         let code = match &error {
-            Error::Audio(_) => EXIT_AUDIO,
+            Error::Audio(_) | Error::Limit(_) => EXIT_AUDIO,
             Error::Model(_) => EXIT_MODEL,
             Error::Language(_) => EXIT_LANGUAGE,
         };
@@ -210,6 +211,11 @@ fn transcribe(args: TranscribeArgs, model_options: &ModelOptions) -> Result<(), 
     }
     if beam == Some(0) {
         return Err(CliError::usage("--beam must be at least 1"));
+    }
+    if beam.is_some_and(|beam| beam > MAX_BEAM) {
+        return Err(CliError::usage(format!(
+            "--beam must be at most {MAX_BEAM}"
+        )));
     }
     if threads == Some(0) {
         return Err(CliError::usage("--threads must be at least 1"));
@@ -459,6 +465,7 @@ mod tests {
     #[test]
     fn maps_error_variants_to_exit_codes() {
         assert_eq!(CliError::from(Error::Audio(String::new())).code, EXIT_AUDIO);
+        assert_eq!(CliError::from(Error::Limit(String::new())).code, EXIT_AUDIO);
         assert_eq!(CliError::from(Error::Model(String::new())).code, EXIT_MODEL);
         assert_eq!(
             CliError::from(Error::Language(String::new())).code,

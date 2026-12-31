@@ -2,7 +2,7 @@
 mod unix {
     use std::fs::{self, Permissions};
     use std::io::{self, BufRead, BufReader, Read, Write};
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{self, RecvTimeoutError};
@@ -10,13 +10,12 @@ mod unix {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use otolith::{Engine, Error, Options, SAMPLE_RATE, Transcript, decode_file};
+    use otolith::{Engine, Error, Options, SAMPLE_RATE, Transcript, decode_file_with_limit};
     use serde::Deserialize;
     use serde_json::{Value, json};
 
     use crate::{
-        CliError, EXIT_AUDIO, EXIT_IO, EXIT_LANGUAGE, EXIT_MODEL, EXIT_USAGE, ModelOptions,
-        ServeArgs, model_manager, validate_target,
+        CliError, EXIT_IO, MAX_BEAM, ModelOptions, ServeArgs, model_manager, validate_target,
     };
 
     const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -88,18 +87,7 @@ mod unix {
                 Error::Audio(message) => Self::Audio(message),
                 Error::Model(message) => Self::Model(message),
                 Error::Language(message) => Self::Language(message),
-            }
-        }
-    }
-
-    impl From<CliError> for ServeError {
-        fn from(error: CliError) -> Self {
-            match error.code {
-                EXIT_USAGE => Self::Usage(error.message),
-                EXIT_AUDIO => Self::Audio(error.message),
-                EXIT_MODEL => Self::Model(error.message),
-                EXIT_LANGUAGE => Self::Language(error.message),
-                _ => Self::Io(error.message),
+                Error::Limit(message) => Self::Limit(message),
             }
         }
     }
@@ -110,8 +98,7 @@ mod unix {
         model: Option<String>,
         threads: Option<usize>,
         max_file_bytes: u64,
-        max_duration: u64,
-        max_duration_samples: u64,
+        max_samples: usize,
         job_timeout: Duration,
         engine: Mutex<Option<Arc<Engine>>>,
     }
@@ -168,8 +155,8 @@ mod unix {
         }
     }
 
-    // An active slot counts a request, including a job that keeps running after its
-    // client was told it timed out, so concurrency and idle exit stay honest.
+    // A slot counts an accepted request until the handler has written its response
+    // and any background job is done, so concurrency and idle exit stay honest.
     struct Slot {
         state: Arc<State>,
     }
@@ -186,11 +173,19 @@ mod unix {
 
     struct SocketGuard {
         path: PathBuf,
+        dev: u64,
+        ino: u64,
     }
 
     impl Drop for SocketGuard {
         fn drop(&mut self) {
-            let _ = fs::remove_file(&self.path);
+            if let Ok(metadata) = fs::symlink_metadata(&self.path)
+                && metadata.file_type().is_socket()
+                && metadata.dev() == self.dev
+                && metadata.ino() == self.ino
+            {
+                let _ = fs::remove_file(&self.path);
+            }
         }
     }
 
@@ -230,8 +225,8 @@ mod unix {
             model: args.model,
             threads: args.threads,
             max_file_bytes: args.max_file_bytes,
-            max_duration: args.max_duration,
-            max_duration_samples: args.max_duration.saturating_mul(u64::from(SAMPLE_RATE)),
+            max_samples: usize::try_from(args.max_duration.saturating_mul(u64::from(SAMPLE_RATE)))
+                .unwrap_or(usize::MAX),
             job_timeout: Duration::from_secs(args.job_timeout),
             engine: Mutex::new(None),
         });
@@ -267,12 +262,16 @@ mod unix {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(|error| {
-                CliError::io(
-                    &format!("create socket directory {}", parent.display()),
-                    error,
-                )
-            })?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|error| {
+                    CliError::io(
+                        &format!("create socket directory {}", parent.display()),
+                        error,
+                    )
+                })?;
         }
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_socket() => match UnixStream::connect(path) {
@@ -309,10 +308,21 @@ mod unix {
                 ));
             }
         }
-        let listener = UnixListener::bind(path)
+        // SAFETY: bind runs at startup before any thread is spawned; the old
+        // process umask is restored right after, so the socket is born 0600.
+        let previous_umask = unsafe { libc::umask(0o177) };
+        let bound = UnixListener::bind(path);
+        unsafe { libc::umask(previous_umask) };
+        let listener = bound
             .map_err(|error| CliError::io(&format!("bind socket {}", path.display()), error))?;
+        let metadata = fs::symlink_metadata(path).map_err(|error| {
+            let _ = fs::remove_file(path);
+            CliError::io(&format!("inspect bound socket {}", path.display()), error)
+        })?;
         let guard = SocketGuard {
             path: path.to_path_buf(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
         };
         fs::set_permissions(path, Permissions::from_mode(0o600)).map_err(|error| {
             CliError::io(&format!("set socket permissions {}", path.display()), error)
@@ -393,10 +403,13 @@ mod unix {
                 return;
             }
         };
-        // Keep the slot in the job thread: a timed-out job that keeps running
-        // still uses one of the allowed concurrent jobs until it finishes.
+        // Both the handler and the job thread hold the slot. A normal response keeps
+        // the request counted until the response is written; a timed-out job keeps it
+        // in the background until it finishes.
         // shortcut: timeout only stops waiting for the job, it does not cancel
         // the running transcription; upgrade when the engine can be cancelled.
+        let slot = Arc::new(slot);
+        let job_slot = Arc::clone(&slot);
         let (sender, receiver) = mpsc::channel();
         let job_context = Arc::clone(&context);
         let spawned = thread::Builder::new()
@@ -404,7 +417,7 @@ mod unix {
             .spawn(move || {
                 let result = transcribe_request(request, &job_context);
                 let _ = sender.send(result);
-                drop(slot);
+                drop(job_slot);
             });
         if let Err(error) = spawned {
             let error = ServeError::Internal(format!("start job thread: {error}"));
@@ -481,6 +494,11 @@ mod unix {
         if beam == Some(0) {
             return Err(ServeError::Usage("beam must be at least 1".into()));
         }
+        if beam.is_some_and(|beam| beam > MAX_BEAM) {
+            return Err(ServeError::Usage(format!(
+                "beam must be at most {MAX_BEAM}"
+            )));
+        }
         let language = request_language(context.language.as_deref(), language)?;
         let metadata =
             fs::metadata(&path).map_err(|error| ServeError::Audio(format!("{path}: {error}")))?;
@@ -494,14 +512,11 @@ mod unix {
                 context.max_file_bytes
             )));
         }
-        let pcm = decode_file(&path)?;
-        if pcm.len() as u64 > context.max_duration_samples {
-            let seconds = pcm.len() as f64 / f64::from(SAMPLE_RATE);
-            return Err(ServeError::Limit(format!(
-                "audio in {path:?} is {seconds:.1} seconds; limit is {} seconds",
-                context.max_duration
-            )));
-        }
+        let pcm =
+            decode_file_with_limit(&path, context.max_samples).map_err(|error| match error {
+                Error::Limit(message) => ServeError::Limit(format!("audio in {path:?}: {message}")),
+                error => ServeError::from(error),
+            })?;
         let engine = context.engine()?;
         let mut options = Options::default();
         if let Some(language) = language {
