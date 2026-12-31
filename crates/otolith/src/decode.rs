@@ -120,6 +120,11 @@ fn decode_native(
         let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
+            Err(SymphoniaError::IoError(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
             Err(SymphoniaError::ResetRequired) => {
                 return Err("chained streams are not supported".to_string());
             }
@@ -350,6 +355,15 @@ mod tests {
     fn rejects_out_of_range_sample_rate() {
         assert!(resample(vec![0.0], 1).is_err());
         assert!(resample(vec![0.0], 4_000_000_000).is_err());
+    }
+
+    #[test]
+    fn decodes_live_webm_natively() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/audio/sample-no-duration.webm");
+        let file = std::fs::File::open(&path).unwrap();
+        let samples = decode_native(Box::new(file), Some("webm")).unwrap();
+        assert!(samples.len() > 23_000, "{} samples", samples.len());
     }
 
     #[test]
