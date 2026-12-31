@@ -8,6 +8,7 @@ Plan, phases, items and completion status live in the [Otolith Roadmap project](
 
 - `crates/otolith-engine/` — pinned copy of tinyasr plus our patches; `NOTICE.md` lists every change.
 - `crates/otolith/` — public Rust API crate: audio decoding, transcription results, subtitles, custom vocabulary, language detection and pinned model downloads.
+- `crates/otolith-cli/` — `otolith` binary: `transcribe` and `models` commands.
 - `crates/otolith-wasm/` — browser build of the engine (wasm32).
 
 ## Audio decoding
@@ -24,6 +25,23 @@ Known limitation: Symphonia's MP4 demuxer does not expose AAC encoder delay, and
 
 Downloads go directly to the pinned source URL (or `ModelSource::Mirror` for a self-hosted HTTP(S) server without credentials, query or fragment in the base URL, using the same `resolve/<revision>/models/<gzip>` layout, or `ModelSource::Directory` for self-hosted `.gz` archives) with no telemetry or analytics. Self-hosted files are verified against the same pinned sizes and hashes.
 
+## CLI
+
+Build the `otolith` binary with `cargo build --release -p otolith-cli`:
+
+```bash
+otolith models list
+otolith models fetch en hi
+otolith transcribe fixtures/audio/sample.wav --language en --format srt
+otolith transcribe - --language en --format text < fixtures/audio/sample.wav
+```
+
+`transcribe` accepts a local file path or `-` for standard input. `--language` selects its model and forces that language; `--model` selects a model asset directly and, without `--language`, detects the language among the model's languages. Output formats are `text` (default), `srt`, `vtt` and `words`; `words` prints JSON with the detected language and each word's `text`, `start`, `end` and `join`. Custom vocabulary phrases can be repeated with `--vocabulary <PHRASE>`, and `--beam` and `--threads` control decoding.
+
+Models are cached in `--model-dir`, `OTOLITH_MODEL_DIR` or `~/.cache/otolith/models`. `--mirror URL` and `--source-dir DIR` select self-hosted archives, still verified against the pinned sizes and hashes.
+
+Exit codes: `0` success, `1` I/O error, `2` usage error, `3` audio error, `4` model error and `5` language error.
+
 ## Development checks
 
 Tests, lint and builds need the wasm target once:
@@ -34,6 +52,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test -p tinyasr
 cargo test -p otolith
+cargo test -p otolith-cli
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
 RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
 ```
@@ -50,6 +69,7 @@ Model-backed tests (ignored by default; CI runs them):
 OTOLITH_MODEL_DIR=~/.cache/otolith/models MALLOC_ARENA_MAX=1 cargo test --release -p tinyasr --test fleurs -- --ignored --nocapture
 OTOLITH_MODEL_DIR=~/.cache/otolith/models MALLOC_ARENA_MAX=1 cargo test --release -p tinyasr --test long_audio -- --ignored --nocapture
 OTOLITH_MODEL_DIR=~/.cache/otolith/models MALLOC_ARENA_MAX=1 cargo test --release -p otolith -- --ignored --nocapture
+OTOLITH_MODEL_DIR=~/.cache/otolith/models MALLOC_ARENA_MAX=1 cargo test --release -p otolith-cli -- --ignored --nocapture
 ```
 
 On glibc servers set `MALLOC_ARENA_MAX=1` (or call `mallopt(M_ARENA_MAX, 1)` in the server entry point): without it,
