@@ -95,6 +95,7 @@ mod unix {
     struct Context {
         manager: otolith::ModelManager,
         language: Option<String>,
+        languages: Vec<String>,
         model: Option<String>,
         threads: Option<usize>,
         max_file_bytes: u64,
@@ -248,10 +249,20 @@ mod unix {
             None => default_socket_path()?,
         };
         let (listener, _socket_guard) = bind_socket(&socket_path)?;
+        let languages = match (&args.language, &args.model) {
+            (_, Some(name)) => manager.catalog().asset(name)?.languages.clone(),
+            (Some(code), None) => manager
+                .catalog()
+                .asset_for_language(code)?
+                .languages
+                .clone(),
+            (None, None) => unreachable!("target validated above"),
+        };
 
         let context = Arc::new(Context {
             manager,
             language: args.language,
+            languages,
             model: args.model,
             threads: args.threads,
             max_file_bytes: args.max_file_bytes,
@@ -546,7 +557,7 @@ mod unix {
                 "beam must be at most {MAX_BEAM}"
             )));
         }
-        let language = request_language(context.language.as_deref(), language)?;
+        let language = request_language(context.language.as_deref(), language, &context.languages)?;
         let metadata =
             fs::metadata(&path).map_err(|error| ServeError::Audio(format!("{path}: {error}")))?;
         if !metadata.is_file() {
@@ -582,15 +593,17 @@ mod unix {
     fn request_language(
         forced: Option<&str>,
         requested: Option<String>,
+        languages: &[String],
     ) -> Result<Option<String>, ServeError> {
         match forced {
             Some(forced) => {
-                if let Some(requested) = requested.as_deref()
-                    && !same_language(forced, requested)
-                {
-                    return Err(ServeError::Language(format!(
-                        "server is configured for language {forced:?}, not {requested:?}"
-                    )));
+                if let Some(requested) = requested.as_deref() {
+                    let forced_language = resolve_language(languages, forced);
+                    if resolve_language(languages, requested) != forced_language {
+                        return Err(ServeError::Language(format!(
+                            "server is configured for language {forced:?}, not {requested:?}"
+                        )));
+                    }
                 }
                 Ok(Some(forced.to_string()))
             }
@@ -598,17 +611,29 @@ mod unix {
         }
     }
 
-    fn same_language(a: &str, b: &str) -> bool {
-        let normalize = |code: &str| {
-            code.trim()
-                .bytes()
-                .map(|byte| match byte {
-                    b'_' => b'-',
-                    _ => byte.to_ascii_lowercase(),
+    // Mirrors the engine's one-language rule: exact match first, case and `-`/`_`
+    // insensitive, then a plain base code resolves to the first matching variant.
+    fn resolve_language<'a>(languages: &'a [String], code: &str) -> Option<&'a str> {
+        let code = code.trim();
+        let same = |left: &str, right: &str| {
+            left.len() == right.len()
+                && left.bytes().zip(right.bytes()).all(|(left, right)| {
+                    left.eq_ignore_ascii_case(&right)
+                        || (matches!(left, b'-' | b'_') && matches!(right, b'-' | b'_'))
                 })
-                .collect::<Vec<_>>()
         };
-        normalize(a) == normalize(b)
+        if let Some(language) = languages.iter().find(|language| same(language, code)) {
+            return Some(language);
+        }
+        languages
+            .iter()
+            .find(|language| {
+                language
+                    .split(['-', '_'])
+                    .next()
+                    .is_some_and(|base| same(base, code))
+            })
+            .map(String::as_str)
     }
 
     fn success_response(transcript: &Transcript) -> Value {

@@ -478,6 +478,29 @@ fn concurrent_starts_leave_one_server() {
 }
 
 #[test]
+fn accepts_forced_language_variants_from_the_model() {
+    let dir = TempDir::new("variants");
+    let socket = dir.path().join("otolith.sock");
+    let mut server = Server::start(&socket, ["--language", "zh", "--idle-timeout", "5"]);
+    server.wait_ready();
+
+    let accepted = send(
+        &socket,
+        &json!({"path": "missing.wav", "language": "zh-Hans"}),
+    );
+    assert_eq!(accepted["error"]["kind"], "audio", "{accepted}");
+
+    let rejected = send(
+        &socket,
+        &json!({"path": "missing.wav", "language": "zh-Hant"}),
+    );
+    assert_eq!(rejected["error"]["kind"], "language", "{rejected}");
+
+    let other = send(&socket, &json!({"path": "missing.wav", "language": "en"}));
+    assert_eq!(other["error"]["kind"], "language", "{other}");
+}
+
+#[test]
 fn serve_requires_a_target() {
     let dir = TempDir::new("usage");
     let output = Command::new(binary())
