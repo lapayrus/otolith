@@ -188,6 +188,23 @@ fn serves_on_private_socket_and_exits_when_idle() {
 }
 
 #[test]
+fn idle_timeout_zero_keeps_server_running() {
+    let dir = TempDir::new("idle-zero");
+    let socket = dir.path().join("otolith.sock");
+    let mut server = Server::start(&socket, ["--language", "en", "--idle-timeout", "0"]);
+    server.wait_ready();
+
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        server.child.try_wait().unwrap().is_none(),
+        "server exited with idle timeout 0"
+    );
+    let response = send(&socket, &json!({"path": "missing.wav"}));
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["kind"], "audio", "{response}");
+}
+
+#[test]
 fn rejects_bad_requests_and_enforces_limits() {
     let dir = TempDir::new("limits");
     let socket = dir.path().join("otolith.sock");
@@ -225,6 +242,16 @@ fn rejects_bad_requests_and_enforces_limits() {
 
     let empty = send_line(&socket, "");
     assert_eq!(empty["error"]["kind"], "usage");
+
+    let oversized = send_line(&socket, &"x".repeat(65_537));
+    assert_eq!(oversized["error"]["kind"], "usage");
+    assert!(
+        oversized["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("request exceeds"),
+        "{oversized}"
+    );
 
     let missing_path = send(&socket, &json!({}));
     assert_eq!(missing_path["error"]["kind"], "usage");

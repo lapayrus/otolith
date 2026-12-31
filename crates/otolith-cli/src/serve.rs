@@ -1,6 +1,6 @@
 #[cfg(unix)]
 mod unix {
-    use std::fs::{self, OpenOptions, Permissions};
+    use std::fs::{self, File, OpenOptions, Permissions};
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -173,12 +173,19 @@ mod unix {
 
     struct SocketGuard {
         path: PathBuf,
+        lock_path: PathBuf,
         dev: u64,
         ino: u64,
     }
 
     impl Drop for SocketGuard {
         fn drop(&mut self) {
+            let Ok(lock) = open_socket_lock(&self.lock_path) else {
+                return;
+            };
+            if lock.lock().is_err() {
+                return;
+            }
             if let Ok(metadata) = fs::symlink_metadata(&self.path)
                 && metadata.file_type().is_socket()
                 && metadata.dev() == self.dev
@@ -186,7 +193,27 @@ mod unix {
             {
                 let _ = fs::remove_file(&self.path);
             }
+            let _ = lock.unlock();
         }
+    }
+
+    fn socket_lock_path(path: &Path) -> Result<PathBuf, CliError> {
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| CliError::usage("socket path has no file name"))?;
+        let mut lock_name = std::ffi::OsString::from(".");
+        lock_name.push(file_name);
+        lock_name.push(".lock");
+        Ok(path.with_file_name(lock_name))
+    }
+
+    fn open_socket_lock(lock_path: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
     }
 
     pub(crate) fn serve(args: ServeArgs, model_options: &ModelOptions) -> Result<(), CliError> {
@@ -276,22 +303,10 @@ mod unix {
                     )
                 })?;
         }
-        let file_name = path
-            .file_name()
-            .ok_or_else(|| CliError::usage("socket path has no file name"))?;
-        let mut lock_name = std::ffi::OsString::from(".");
-        lock_name.push(file_name);
-        lock_name.push(".lock");
-        let lock_path = path.with_file_name(lock_name);
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|error| {
-                CliError::io(&format!("open socket lock {}", lock_path.display()), error)
-            })?;
+        let lock_path = socket_lock_path(path)?;
+        let lock = open_socket_lock(&lock_path).map_err(|error| {
+            CliError::io(&format!("open socket lock {}", lock_path.display()), error)
+        })?;
         lock.lock().map_err(|error| {
             CliError::io(&format!("lock socket {}", lock_path.display()), error)
         })?;
@@ -304,9 +319,14 @@ mod unix {
                     ));
                 }
                 Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                    fs::remove_file(path).map_err(|error| {
-                        CliError::io(&format!("remove stale socket {}", path.display()), error)
-                    })?;
+                    if let Err(error) = fs::remove_file(path)
+                        && error.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(CliError::io(
+                            &format!("remove stale socket {}", path.display()),
+                            error,
+                        ));
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -343,6 +363,7 @@ mod unix {
         })?;
         let guard = SocketGuard {
             path: path.to_path_buf(),
+            lock_path,
             dev: metadata.dev(),
             ino: metadata.ino(),
         };
