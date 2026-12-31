@@ -14,6 +14,8 @@ converted to stereo 44.1 kHz PCM16 (`sample.wav`), and encoded with ffmpeg:
 - `sample-fragmented.mp4`: fragmented MP4 Opus (`empty_moov+frag_keyframe`, movie duration 0)
 - `sample-multitrack.mp4`: 3 s video track plus 1.5 s Opus audio track
 - `sample-no-duration.webm`: live WebM Opus without `Duration` or `DefaultDuration`, so packets carry no duration
+- `sample-2.5ms.webm`: WebM Opus with 2.5 ms packets in its 1 ms container timebase
+- `sample-vorbis.webm`: WebM Vorbis (libvorbis q4)
 - `sample.wma`: WMA v2 (ffmpeg wmav2 96 kbps), used by the ffmpeg fallback test
 
 Used by `crates/otolith/tests/decode.rs`.

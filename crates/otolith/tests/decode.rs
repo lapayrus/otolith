@@ -136,6 +136,29 @@ fn decodes_fragmented_and_multitrack_mp4_opus() {
 }
 
 #[test]
+fn decodes_webm_opus_with_short_packets() {
+    let dir = audio_dir();
+    let wav = decode_file(dir.join("sample.wav")).unwrap();
+    let path = dir.join("sample-2.5ms.webm");
+    let bytes = fs::read(&path).unwrap();
+    for samples in [decode_file(&path).unwrap(), decode_bytes(&bytes).unwrap()] {
+        let delta = samples.len().abs_diff(EXPECTED_SAMPLES);
+        assert!(delta <= 300, "{} samples", samples.len());
+        assert!(correlation(&wav, &samples) > 0.99, "misaligned");
+    }
+}
+
+#[test]
+fn decodes_webm_vorbis() {
+    let dir = audio_dir();
+    let wav = decode_file(dir.join("sample.wav")).unwrap();
+    let samples = decode_file(dir.join("sample-vorbis.webm")).unwrap();
+    let delta = samples.len().abs_diff(EXPECTED_SAMPLES);
+    assert!(delta <= 300, "{} samples", samples.len());
+    assert!(correlation(&wav, &samples) > 0.99, "misaligned");
+}
+
+#[test]
 fn decodes_webm_without_declared_duration() {
     let dir = audio_dir();
     let wav = decode_file(dir.join("sample.wav")).unwrap();

@@ -124,6 +124,9 @@ fn decode_native(
     let mut interleaved = Vec::new();
     let mut rate = 0u32;
     let mut channels = 0usize;
+    let mut fine_timebase = false;
+    let mut last_packet_start = 0usize;
+    let mut last_packet_dur = Duration::ZERO;
     loop {
         let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
@@ -154,11 +157,13 @@ fn decode_native(
             if rate == 0 || channels == 0 {
                 return Err("audio has no sample rate or channels".to_string());
             }
+            fine_timebase = fine_time_base(time_base, rate);
         } else if rate != buffer_rate || channels != buffer_channels {
             return Err("audio format changes mid-stream".to_string());
         }
         let mut keep = buffer.frames();
-        if !packet.dur.is_zero()
+        if fine_timebase
+            && !packet.dur.is_zero()
             && let Some(valid_frames) = frames_for_duration(packet.dur, time_base, rate)
         {
             keep = keep.min(valid_frames);
@@ -167,6 +172,8 @@ fn decode_native(
             continue;
         }
         let slice = buffer.slice(..keep);
+        last_packet_start = mono.len();
+        last_packet_dur = packet.dur;
         interleaved.resize(slice.samples_interleaved(), 0.0);
         slice.copy_to_slice_interleaved(&mut interleaved);
         for frame in interleaved.chunks_exact(channels) {
@@ -177,6 +184,17 @@ fn decode_native(
 
     if rate == 0 {
         return Err("no decodable audio".to_string());
+    }
+    if !fine_timebase
+        && params.codec == CODEC_ID_OPUS
+        && last_packet_start < mono.len()
+        && !last_packet_dur.is_zero()
+        && let Some(valid_frames) = frames_for_duration(last_packet_dur, time_base, rate)
+    {
+        let frames = mono.len() - last_packet_start;
+        if valid_frames < frames {
+            mono.truncate(last_packet_start + valid_frames);
+        }
     }
     let pre_skip = if params.codec == CODEC_ID_OPUS {
         match delay {
@@ -205,6 +223,12 @@ fn decode_native(
     }
 
     resample(mono, rate).map(sanitize)
+}
+
+fn fine_time_base(time_base: Option<TimeBase>, rate: u32) -> bool {
+    time_base.is_some_and(|time_base| {
+        u128::from(time_base.numer.get()) * u128::from(rate) <= u128::from(time_base.denom.get())
+    })
 }
 
 fn frames_for_duration(
@@ -528,6 +552,8 @@ mod tests {
             ("sample.mp4", 0, true),
             ("sample-fragmented.mp4", 300, true),
             ("sample-multitrack.mp4", 300, true),
+            ("sample-2.5ms.webm", 300, true),
+            ("sample-vorbis.webm", 300, true),
         ] {
             let samples = native_fixture(name);
             let delta = samples.len().abs_diff(24_000);
