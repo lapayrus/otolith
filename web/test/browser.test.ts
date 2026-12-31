@@ -913,7 +913,9 @@ test("switching languages in the same model file reuses the worker", async (t: T
       try {
         const en = await client.prepare("en");
         const ru = await client.prepare("ru");
+        const afterRu = await client.getStats();
         const en2 = await client.prepare("EN");
+        const afterEn = await client.getStats();
         await client.startMicrophone("ru");
         const live = await client.getStats();
         await client.stopMicrophone();
@@ -921,6 +923,7 @@ test("switching languages in the same model file reuses the worker", async (t: T
           workers,
           threads: live.threads,
           languages: [en.language, ru.language, en2.language],
+          statsLanguages: [afterRu.language, afterEn.language],
           liveLanguage: live.language,
         };
       } finally {
@@ -930,6 +933,7 @@ test("switching languages in the same model file reuses the worker", async (t: T
     assert.equal(result.workers, 1);
     assert.equal(result.threads, 1);
     assert.deepEqual(result.languages, ["en", "ru", "EN"]);
+    assert.deepEqual(result.statsLanguages, ["ru", "EN"]);
     assert.equal(result.liveLanguage, "ru");
   } finally {
     await context.close();
@@ -1050,8 +1054,9 @@ test("close cancels queued start and prepare work waiting behind a stop", async 
       }
       globalThis.Worker = FakeWorker as unknown as typeof Worker;
       const { OtolithClient } = await import("/index.js");
+      const blob = await (await fetch("/fixture.wav")).blob();
       const results: unknown[] = [];
-      for (const mode of ["start", "prepare"]) {
+      for (const mode of ["start", "prepare", "file"]) {
         FakeWorker.instances = 0;
         const states: string[] = [];
         const client = new OtolithClient({
@@ -1067,10 +1072,15 @@ test("close cancels queued start and prepare work waiting behind a stop", async 
                   () => "ok",
                   (error) => (error instanceof Error ? error.message : String(error)),
                 )
-              : client.prepare("ru").then(
-                  () => "ok",
-                  (error) => (error instanceof Error ? error.message : String(error)),
-                );
+              : mode === "prepare"
+                ? client.prepare("ru").then(
+                    () => "ok",
+                    (error) => (error instanceof Error ? error.message : String(error)),
+                  )
+                : client.transcribeFile(blob, "en").then(
+                    () => "ok",
+                    (error) => (error instanceof Error ? error.message : String(error)),
+                  );
           await client.close();
           const queuedResult = await queued;
           await stop.catch(() => {});
@@ -1186,6 +1196,204 @@ test("a second stop cancels a queued microphone start", async (t: TestContext) =
   }
 });
 
+test("closing during a file transcription load ends idle without reporting an error", async (t: TestContext) => {
+  const { context } = await newContext({ delayModelMs: 600 });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
+      });
+      const blob = await (await fetch("/fixture.wav")).blob();
+      const file = client.transcribeFile(blob, "en").then(
+        () => "ok",
+        (error) => (error instanceof Error ? error.message : String(error)),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      await client.close();
+      const message = await file;
+      return { states, errors, message };
+    });
+    assert.deepEqual(result.states, ["preparing", "idle"]);
+    assert.deepEqual(result.errors, []);
+    assert.match(result.message, /client closed/);
+  } finally {
+    await context.close();
+  }
+});
+
+test("closing while a second prepare waits on another model init cancels it", async (t: TestContext) => {
+  const { context } = await newContext({ delayModelMs: 600 });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const OriginalWorker = globalThis.Worker;
+      let workers = 0;
+      globalThis.Worker = class extends OriginalWorker {
+        constructor(...args: ConstructorParameters<typeof Worker>) {
+          super(...args);
+          workers++;
+        }
+      };
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
+      });
+      const first = client.prepare("en").then(
+        () => "ok",
+        (error) => (error instanceof Error ? error.message : String(error)),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      const second = client.prepare("ar").then(
+        () => "ok",
+        (error) => (error instanceof Error ? error.message : String(error)),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      await client.close();
+      const results = await Promise.all([first, second]);
+      return { results, states, errors, workers };
+    });
+    assert.deepEqual(result.results, ["client closed", "client closed"]);
+    assert.deepEqual(result.states, ["preparing", "preparing", "idle"]);
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.workers, 1);
+  } finally {
+    await context.close();
+  }
+});
+
+test("reconnecting the widget ignores stale errors from a closed client", async (t: TestContext) => {
+  const { context } = await newContext({ delayModelMs: 600 });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    await page.getByLabel("Audio file").setInputFiles(fixture);
+    await page.waitForFunction(
+      () => document.querySelector("otolith-transcriber")?.dataset.state === "preparing",
+      undefined,
+      { timeout: 30_000 },
+    );
+    await page.evaluate(() => {
+      const element = document.querySelector("otolith-transcriber")!;
+      element.remove();
+      document.body.append(element);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(await page.locator("[data-status]").textContent(), "Ready.");
+    assert.notEqual(
+      await page.locator("otolith-transcriber").getAttribute("data-state"),
+      "error",
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("reconnecting the widget resets a pending microphone startup", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    await context.addInitScript(() => {
+      globalThis.__gumCalls = 0;
+      const md = navigator.mediaDevices;
+      const original = md.getUserMedia.bind(md);
+      md.getUserMedia = async (constraints) => {
+        globalThis.__gumCalls++;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return original(constraints);
+      };
+    });
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    await page.evaluate(() => {
+      document.querySelector("otolith-transcriber")?.remove();
+      class FakeWorker {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: { type: string; id?: number; language?: string; sessionId?: number }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "session-start") {
+            send({ type: "session-started", id: message.id });
+          } else if (message.type === "session-stop") {
+            send({
+              type: "finished",
+              id: message.id,
+              sessionId: message.sessionId,
+              events: [],
+            });
+          } else if (message.type === "stats") {
+            send({
+              type: "stats",
+              id: message.id,
+              language: "en",
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const element = document.createElement("otolith-transcriber");
+      element.setAttribute("language", "en");
+      document.body.append(element);
+    });
+    const element = page.locator("otolith-transcriber");
+    await element.locator("[data-mic]").click();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await page.evaluate(() => {
+      const el = document.querySelector("otolith-transcriber")!;
+      el.remove();
+      document.body.append(el);
+    });
+    await element.locator("[data-mic]").click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector("[data-status]")?.textContent === "Listening…" &&
+        globalThis.__gumCalls >= 2,
+      undefined,
+      { timeout: 10_000 },
+    );
+    const result = await page.evaluate(() => ({
+      calls: globalThis.__gumCalls,
+      status: document.querySelector("[data-status]")?.textContent,
+    }));
+    assert.ok(result.calls >= 2, JSON.stringify(result));
+    assert.equal(result.status, "Listening…");
+    await page.evaluate(() => document.querySelector("otolith-transcriber")?.remove());
+  } finally {
+    await context.close();
+  }
+});
+
 test("stop followed immediately by start keeps the new microphone live", async (t: TestContext) => {
   const { context } = await newContext({ trackMicrophones: true });
   try {
@@ -1267,7 +1475,7 @@ test("getStats near the idle timeout does not kill the worker", async (t: TestCo
   }
 });
 
-test("stopping during microphone startup closes the stream without listening", async (t: TestContext) => {
+test("stopping during microphone startup does not open the microphone or listen", async (t: TestContext) => {
   const { context } = await newContext({ delayModelMs: 800, trackMicrophones: true });
   try {
     const page = await context.newPage();
@@ -1281,19 +1489,16 @@ test("stopping during microphone startup closes the stream without listening", a
         onState: (state) => states.push(state),
       });
       const start = client.startMicrophone("en");
-      for (let i = 0; i < 100 && globalThis.__micStreams.length === 0; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => setTimeout(resolve, 150));
       await client.stopMicrophone();
       await start;
       const tracks = globalThis.__micStreams.flatMap((stream) =>
         stream.getTracks().map((track) => track.readyState),
       );
       await client.close();
-      return { states, tracks };
+      return { states, tracks, streams: globalThis.__micStreams.length };
     });
-    assert.ok(result.tracks.length > 0);
+    assert.equal(result.streams, 0, result.tracks.join(","));
     assert.ok(result.tracks.every((state) => state === "ended"), result.tracks.join(","));
     assert.equal(result.states.includes("listening"), false, result.states.join(","));
     assert.match(result.states[result.states.length - 1] ?? "", /^(ready|idle)$/);
@@ -1315,10 +1520,7 @@ test("an old startup failure does not stop a newer microphone", async (t: TestCo
         idleTimeoutMs: 0,
         onState: (state) => states.push(state),
       });
-      const first = client.startMicrophone("en");
-      for (let i = 0; i < 100 && globalThis.__micStreams.length === 0; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
+      const first = client.startMicrophone("en").catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, 250));
       await client.stopMicrophone();
       const second = client.startMicrophone("ar");
@@ -1330,8 +1532,11 @@ test("an old startup failure does not stop a newer microphone", async (t: TestCo
       await first.catch(() => {});
       return { states, trackStates };
     });
-    assert.ok(result.trackStates.length >= 2, JSON.stringify(result.trackStates));
-    assert.equal(result.trackStates[0], "ended");
+    assert.ok(result.trackStates.length >= 1, JSON.stringify(result.trackStates));
+    assert.ok(
+      result.trackStates.slice(0, -1).every((state) => state === "ended"),
+      JSON.stringify(result.trackStates),
+    );
     assert.equal(result.trackStates[result.trackStates.length - 1], "live");
     assert.equal(result.states.includes("listening"), true, result.states.join(","));
   } finally {
@@ -1340,7 +1545,7 @@ test("an old startup failure does not stop a newer microphone", async (t: TestCo
 });
 
 test("close after stopping during a download does not wait for the fetch", async (t: TestContext) => {
-  const { context } = await newContext({ delayModelMs: 1000, trackMicrophones: true });
+  const { context } = await newContext({ delayModelMs: 1000 });
   try {
     const page = await context.newPage();
     page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
@@ -1348,19 +1553,50 @@ test("close after stopping during a download does not wait for the fetch", async
     const result = await page.evaluate(async () => {
       const { OtolithClient } = await import("/index.js");
       const client = new OtolithClient({ idleTimeoutMs: 0 });
-      const start = client.startMicrophone("en");
-      for (let i = 0; i < 100 && globalThis.__micStreams.length === 0; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
+      const start = client.startMicrophone("en").catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, 100));
       await client.stopMicrophone();
       const before = performance.now();
       await client.close();
       const elapsed = performance.now() - before;
-      await start.catch(() => {});
+      await start;
       return { elapsed };
     });
     assert.ok(result.elapsed < 500, `close took ${result.elapsed} ms`);
+  } finally {
+    await context.close();
+  }
+});
+
+test("microphone opens only after the model is ready", async (t: TestContext) => {
+  const { context } = await newContext({ delayModelMs: 400, trackMicrophones: true });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+      });
+      try {
+        const start = client.startMicrophone("en");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const during = globalThis.__micStreams.length;
+        await start;
+        const after = globalThis.__micStreams.length;
+        const lastState = states[states.length - 1];
+        await client.stopMicrophone();
+        return { during, after, lastState };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.equal(result.during, 0);
+    assert.equal(result.after, 1);
+    assert.equal(result.lastState, "listening");
   } finally {
     await context.close();
   }

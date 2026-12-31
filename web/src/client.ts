@@ -89,6 +89,7 @@ export class OtolithClient {
   private mic: OpenMic | null = null;
   private micActive = false;
   private micReady = false;
+  private micOpening = false;
   private micGeneration = 0;
   private micStartPromise: Promise<void> | null = null;
   private micStopPromise: Promise<Transcript> | null = null;
@@ -101,6 +102,7 @@ export class OtolithClient {
   private openWords: Word[] = [];
   private tailWords: Word[] = [];
   private transcriptLanguage = "";
+  private lastLanguage = "";
   private state: ClientState = "idle";
   private transcribingFile = false;
   private closeCount = 0;
@@ -147,6 +149,7 @@ export class OtolithClient {
     this.emitState("preparing");
     try {
       const stats = await this.loadWorker(language);
+      this.lastLanguage = language;
       this.emitState("ready");
       return stats;
     } catch (error) {
@@ -221,19 +224,24 @@ export class OtolithClient {
     };
     const closeContext = () => context.close().catch(() => {});
     try {
-      // Open the microphone after the AudioContext was created in the user gesture.
-      const mic = await openMicrophone(context, (samples) => this.onMicChunk(samples));
+      await this.loadWorker(language);
+      if (generation !== this.micGeneration) {
+        await closeContext();
+        return;
+      }
+      this.micOpening = true;
+      let mic: OpenMic;
+      try {
+        mic = await openMicrophone(context, (samples) => this.onMicChunk(samples));
+      } finally {
+        this.micOpening = false;
+      }
       ownedMic = mic;
       if (generation !== this.micGeneration) {
         await stopOwned();
         return;
       }
       this.mic = mic;
-      await this.loadWorker(language);
-      if (generation !== this.micGeneration) {
-        await stopOwned();
-        return;
-      }
       const id = this.nextId++;
       this.micSessionId = id;
       const started = this.expect<boolean>(id);
@@ -292,6 +300,7 @@ export class OtolithClient {
     const generation = ++this.micGeneration;
     const sessionId = this.micSessionId;
     const pendingStart = this.micStartPromise;
+    const opening = this.micOpening;
     const mic = this.mic;
     this.mic = null;
     this.micActive = false;
@@ -301,8 +310,8 @@ export class OtolithClient {
     try {
       if (mic) await mic.stop();
       if (generation !== this.micGeneration) return this.transcript;
-      // If the microphone had not opened yet, wait for startup to unwind and close it.
-      if (!mic && pendingStart) await pendingStart.catch(() => {});
+      // If the microphone is opening, wait for startup to unwind and close it.
+      if (!mic && opening && pendingStart) await pendingStart.catch(() => {});
       if (generation !== this.micGeneration) return this.transcript;
       if (this.worker && this.workerReady) {
         const id = this.nextId++;
@@ -406,7 +415,11 @@ export class OtolithClient {
       const id = this.nextId++;
       const response = this.expect<WorkerStats>(id);
       this.worker.postMessage({ type: "stats", id } satisfies WorkerRequest);
-      return await response;
+      const stats = await response;
+      if (this.lastLanguage && stats.language !== this.lastLanguage) {
+        return { ...stats, language: this.lastLanguage };
+      }
+      return stats;
     } finally {
       this.finishOperation();
     }
@@ -432,12 +445,15 @@ export class OtolithClient {
   }
 
   private async loadWorker(language: string): Promise<WorkerStats> {
+    const closeToken = this.closeCount;
     const modelFile = assetForLanguage(language).file;
     if (this.initPromise && this.initLanguage === modelFile) {
       const stats = await this.initPromise;
+      if (closeToken !== this.closeCount) throw new Error("client closed");
       return stats.language === language ? stats : { ...stats, language };
     }
     if (this.initPromise) await this.initPromise.catch(() => {});
+    if (closeToken !== this.closeCount) throw new Error("client closed");
     if (this.worker && this.workerLanguage === modelFile && this.workerReady) {
       const stats = this.workerStats!;
       return stats.language === language ? stats : { ...stats, language };
@@ -621,6 +637,7 @@ export class OtolithClient {
 
   private resetTranscript(language: string): void {
     this.transcriptLanguage = language;
+    this.lastLanguage = language;
     this.finalWords = [];
     this.openWords = [];
     this.tailWords = [];

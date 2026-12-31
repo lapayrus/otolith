@@ -36,13 +36,18 @@ export class OtolithTranscriberElement extends HTMLElementBase {
 
   connectedCallback(): void {
     if (!this.rendered) this.render();
+    this.micPending = false;
     this.select.value = this.initialLanguage();
     this.initClient();
+    this.transcriptEl.textContent = "";
+    this.transcriptEl.dataset.partial = "false";
+    this.dataset.state = "idle";
     this.statusEl.textContent = "Ready.";
     this.updateControls("idle");
   }
 
   disconnectedCallback(): void {
+    this.micPending = false;
     const client = this.client;
     this.client = null;
     if (client) void client.close().catch(() => {});
@@ -130,15 +135,26 @@ export class OtolithTranscriberElement extends HTMLElementBase {
   private initClient(): void {
     const idleTimeout = this.numberAttribute("idle-timeout");
     const threads = this.numberAttribute("threads");
+    const holder: { client: OtolithClient | null } = { client: null };
     const options: ClientOptions = {
-      onState: (state) => this.onState(state),
-      onTranscript: (transcript) => this.onTranscript(transcript),
-      onProgress: (progress) => this.onProgress(progress),
-      onError: (error) => this.showError(error),
+      onState: (state) => {
+        if (this.client === holder.client) this.onState(state);
+      },
+      onTranscript: (transcript) => {
+        if (this.client === holder.client) this.onTranscript(transcript);
+      },
+      onProgress: (progress) => {
+        if (this.client === holder.client) this.onProgress(progress);
+      },
+      onError: (error) => {
+        if (this.client === holder.client) this.showError(error);
+      },
     };
     if (idleTimeout !== undefined) options.idleTimeoutMs = idleTimeout;
     if (threads !== undefined && threads > 1) options.threads = threads;
-    this.client = new OtolithClient(options);
+    const client = new OtolithClient(options);
+    holder.client = client;
+    this.client = client;
   }
 
   private numberAttribute(name: string): number | undefined {
@@ -149,21 +165,26 @@ export class OtolithTranscriberElement extends HTMLElementBase {
   }
 
   private async toggleMicrophone(): Promise<void> {
-    if (!this.client || this.micPending) return;
+    const client = this.client;
+    if (!client || this.micPending) return;
     this.micPending = true;
     this.micButton.disabled = true;
     try {
-      if (this.client && this.micButton.getAttribute("aria-pressed") === "true") {
-        await this.client.stopMicrophone();
+      if (this.micButton.getAttribute("aria-pressed") === "true") {
+        await client.stopMicrophone();
       } else {
-        await this.client.startMicrophone(this.select.value);
+        await client.startMicrophone(this.select.value);
       }
     } catch (error) {
-      this.showError(error instanceof Error ? error : new Error(String(error)));
+      if (this.client === client) {
+        this.showError(error instanceof Error ? error : new Error(String(error)));
+      }
     } finally {
-      this.micPending = false;
-      const state = this.currentState();
-      this.micButton.disabled = state === "preparing" || state === "transcribing";
+      if (this.client === client) {
+        this.micPending = false;
+        const state = this.currentState();
+        this.micButton.disabled = state === "preparing" || state === "transcribing";
+      }
     }
   }
 
@@ -172,11 +193,14 @@ export class OtolithTranscriberElement extends HTMLElementBase {
   }
 
   private async transcribeFile(file: File): Promise<void> {
-    if (!this.client) return;
+    const client = this.client;
+    if (!client) return;
     try {
-      await this.client.transcribeFile(file, this.select.value);
+      await client.transcribeFile(file, this.select.value);
     } catch (error) {
-      this.showError(error instanceof Error ? error : new Error(String(error)));
+      if (this.client === client) {
+        this.showError(error instanceof Error ? error : new Error(String(error)));
+      }
     }
   }
 
