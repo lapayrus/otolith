@@ -87,10 +87,29 @@ fn uses_ffmpeg_fallback_for_other_formats() {
 }
 
 #[test]
+#[cfg(not(windows))]
+fn decodes_relative_colon_path_with_ffmpeg() {
+    let name = format!("otolith-test-{}:colon.wma", std::process::id());
+    let path = PathBuf::from(&name);
+    fs::copy(audio_dir().join("sample.wma"), &path).unwrap();
+    let result = decode_file(&path);
+    let _ = fs::remove_file(&path);
+    let installed = ffmpeg_installed();
+    match result {
+        Ok(samples) if installed => check_clip(&name, &samples),
+        Ok(_) => panic!("decoded without ffmpeg"),
+        Err(Error::Audio(message)) if !installed => {
+            assert!(message.contains("ffmpeg not found"), "{message}");
+        }
+        Err(error) => panic!("colon path failed: {error}"),
+    }
+}
+
+#[test]
 fn opus_trims_encoder_delay_and_padding() {
     let dir = audio_dir();
     let wav = decode_file(dir.join("sample.wav")).unwrap();
-    for (name, max_delta) in [("sample.opus", 0), ("sample.webm", 8), ("sample.mp4", 300)] {
+    for (name, max_delta) in [("sample.opus", 0), ("sample.webm", 8), ("sample.mp4", 0)] {
         let samples = decode_file(dir.join(name)).unwrap();
         let delta = samples.len().abs_diff(EXPECTED_SAMPLES);
         assert!(delta <= max_delta, "{name}: {} samples", samples.len());

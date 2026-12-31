@@ -98,6 +98,8 @@ fn decode_native(
         .map_err(|error| format!("probe: {error}"))?;
 
     let is_mp4 = format.format_info().format == FORMAT_ID_ISOMP4;
+    let media_duration = format.media_info().duration;
+    let media_time_base = format.media_info().time_base;
     let (track_id, mut params, delay, time_base) = {
         let track = format
             .default_track(TrackType::Audio)
@@ -188,6 +190,14 @@ fn decode_native(
     };
     let trim = pre_skip.min(mono.len());
     mono.drain(..trim);
+    if is_mp4
+        && params.codec == CODEC_ID_OPUS
+        && let Some(duration) = media_duration
+        && let Some(frames) = frames_for_duration(duration, media_time_base, rate)
+    {
+        // Symphonia's MP4 demuxer does not expose Opus end padding on the track.
+        mono.truncate(frames);
+    }
 
     resample(mono, rate).map(sanitize)
 }
@@ -351,7 +361,16 @@ fn check_manifest(prefix: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn ffmpeg_input_path(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let current = std::env::current_dir().map_err(|error| format!("current directory: {error}"))?;
+    Ok(current.join(path))
+}
+
 fn run_ffmpeg(path: &Path) -> Result<Option<Vec<f32>>, String> {
+    let input = ffmpeg_input_path(path)?;
     let mut command = Command::new("ffmpeg");
     command
         .args([
@@ -362,7 +381,7 @@ fn run_ffmpeg(path: &Path) -> Result<Option<Vec<f32>>, String> {
             "-nostdin",
             "-i",
         ])
-        .arg(path)
+        .arg(&input)
         .args(["-vn", "-map", "0:a:0", "-ac", "1", "-ar"])
         .arg(SAMPLE_RATE.to_string())
         .args(["-f", "f32le", "-acodec", "pcm_f32le", "-"]);
@@ -501,7 +520,7 @@ mod tests {
             ("sample.ogg", 0, true),
             ("sample.opus", 0, true),
             ("sample.webm", 8, true),
-            ("sample.mp4", 300, true),
+            ("sample.mp4", 0, true),
         ] {
             let samples = native_fixture(name);
             let delta = samples.len().abs_diff(24_000);
@@ -526,6 +545,13 @@ mod tests {
         }
         assert!(check_manifest(b"RIFF....WAVE").is_ok());
         assert!(check_manifest(b"ID3\x04").is_ok());
+    }
+
+    #[test]
+    fn resolves_relative_ffmpeg_path() {
+        let path = ffmpeg_input_path(std::path::Path::new("a:b.wma")).unwrap();
+        assert!(path.is_absolute());
+        assert_eq!(path.file_name().unwrap(), "a:b.wma");
     }
 
     #[test]
