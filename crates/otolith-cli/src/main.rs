@@ -255,11 +255,6 @@ fn validate_target(
     language: Option<&str>,
     model: Option<&str>,
 ) -> Result<(), CliError> {
-    if language.is_none() && model.is_none() {
-        return Err(CliError::usage(
-            "specify --language <CODE> or --model <NAME>",
-        ));
-    }
     match (language, model) {
         (Some(code), None) => {
             manager.catalog().asset_for_language(code)?;

@@ -41,8 +41,10 @@ pub fn decode_file(path: impl AsRef<Path>) -> Result<Vec<f32>, Error> {
     decode_file_with_optional_limit(path.as_ref(), None)
 }
 
-/// Decode an audio file like [`decode_file`], failing early with [`Error::Limit`]
-/// instead of buffering more than `max_samples` mono 16 kHz samples.
+/// Decode an audio file like [`decode_file`], failing with [`Error::Limit`] once
+/// the decoded audio exceeds `max_samples` mono 16 kHz samples. Native decoding
+/// stops within at most about five seconds of the cap (to allow codec delay and
+/// end-padding trims); the `ffmpeg` fallback stops reading at the cap.
 pub fn decode_file_with_limit(
     path: impl AsRef<Path>,
     max_samples: usize,
@@ -514,13 +516,25 @@ fn run_ffmpeg(path: &Path, max_samples: Option<usize>) -> Result<Option<Vec<f32>
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("cannot run ffmpeg: {error}").into()),
     };
-    let mut stderr = child.stderr.take().map(|mut pipe| {
-        thread::spawn(move || {
-            let mut message = String::new();
-            let _ = pipe.read_to_string(&mut message);
-            message
-        })
-    });
+    let mut stderr = match child.stderr.take() {
+        Some(mut pipe) => {
+            match thread::Builder::new()
+                .name("ffmpeg-stderr".into())
+                .spawn(move || {
+                    let mut message = String::new();
+                    let _ = pipe.read_to_string(&mut message);
+                    message
+                }) {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("start stderr reader: {error}").into());
+                }
+            }
+        }
+        None => None,
+    };
     let mut stdout = child
         .stdout
         .take()
@@ -745,6 +759,74 @@ mod tests {
         let file = std::fs::File::open(&path).unwrap();
         let samples = decode_native(Box::new(file), Some("webm"), None).unwrap();
         assert!(samples.len() > 23_000, "{} samples", samples.len());
+    }
+
+    #[test]
+    fn stops_native_decode_early_at_duration_limit() {
+        use std::io::{Seek, SeekFrom};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingSource {
+            inner: Cursor<Vec<u8>>,
+            read: Arc<AtomicUsize>,
+        }
+
+        impl Read for CountingSource {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.inner.read(buf)?;
+                self.read.fetch_add(read, Ordering::Relaxed);
+                Ok(read)
+            }
+        }
+
+        impl Seek for CountingSource {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        impl MediaSource for CountingSource {
+            fn is_seekable(&self) -> bool {
+                true
+            }
+
+            fn byte_len(&self) -> Option<u64> {
+                Some(self.inner.get_ref().len() as u64)
+            }
+        }
+
+        let seconds = 20u32;
+        let data_size = seconds * SAMPLE_RATE * 2;
+        let mut wav = Vec::with_capacity(44 + data_size as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+        wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_size.to_le_bytes());
+        wav.resize(44 + data_size as usize, 0);
+
+        let total = wav.len();
+        let read = Arc::new(AtomicUsize::new(0));
+        let source = CountingSource {
+            inner: Cursor::new(wav),
+            read: Arc::clone(&read),
+        };
+        let result = decode_native(Box::new(source), Some("wav"), Some(SAMPLE_RATE as usize));
+        assert!(matches!(result, Err(DecodeFailure::Limit)), "{result:?}");
+        let read = read.load(Ordering::Relaxed);
+        assert!(read < total, "read {read} of {total} bytes");
+        assert!(
+            read < 250_000,
+            "read too much before stopping: {read} bytes"
+        );
     }
 
     #[test]

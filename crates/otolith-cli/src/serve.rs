@@ -1,6 +1,6 @@
 #[cfg(unix)]
 mod unix {
-    use std::fs::{self, Permissions};
+    use std::fs::{self, OpenOptions, Permissions};
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -190,6 +190,9 @@ mod unix {
     }
 
     pub(crate) fn serve(args: ServeArgs, model_options: &ModelOptions) -> Result<(), CliError> {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: mallopt only tunes the process allocator before any thread starts.
+        let _ = unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
         if args.language.is_none() && args.model.is_none() {
             return Err(CliError::usage(
                 "specify --language <CODE> or --model <NAME>",
@@ -273,6 +276,25 @@ mod unix {
                     )
                 })?;
         }
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| CliError::usage("socket path has no file name"))?;
+        let mut lock_name = std::ffi::OsString::from(".");
+        lock_name.push(file_name);
+        lock_name.push(".lock");
+        let lock_path = path.with_file_name(lock_name);
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|error| {
+                CliError::io(&format!("open socket lock {}", lock_path.display()), error)
+            })?;
+        lock.lock().map_err(|error| {
+            CliError::io(&format!("lock socket {}", lock_path.display()), error)
+        })?;
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_socket() => match UnixStream::connect(path) {
                 Ok(_) => {
@@ -327,6 +349,7 @@ mod unix {
         fs::set_permissions(path, Permissions::from_mode(0o600)).map_err(|error| {
             CliError::io(&format!("set socket permissions {}", path.display()), error)
         })?;
+        let _ = lock.unlock();
         Ok((listener, guard))
     }
 

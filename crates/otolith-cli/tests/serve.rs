@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -370,6 +370,84 @@ fn times_out_a_slow_job_and_keeps_its_slot() {
         ),
         "timed-out job released its slot early: {error}"
     );
+}
+
+#[test]
+fn refuses_live_socket_without_disturbing_server() {
+    let dir = TempDir::new("live");
+    let socket = dir.path().join("otolith.sock");
+    let mut first = Server::start(&socket, ["--language", "en", "--idle-timeout", "5"]);
+    first.wait_ready();
+
+    let second = Command::new(binary())
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .args(["--language", "en"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert_eq!(second.status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("already in use"), "stderr: {stderr}");
+
+    let response = send(&socket, &json!({"path": "missing.wav"}));
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["kind"], "audio", "{response}");
+}
+
+#[test]
+fn does_not_remove_a_replacement_socket() {
+    let dir = TempDir::new("replacement");
+    let socket = dir.path().join("otolith.sock");
+    let mut server = Server::start(&socket, ["--language", "en", "--idle-timeout", "1"]);
+    server.wait_ready();
+
+    fs::remove_file(&socket).unwrap();
+    let successor = UnixListener::bind(&socket).unwrap();
+    let ino = fs::symlink_metadata(&socket).unwrap().ino();
+
+    let status = server.wait_exit();
+    let stderr = server.stderr();
+    assert!(status.success(), "exit {status}: {stderr}");
+
+    let metadata = fs::symlink_metadata(&socket).expect("replacement socket should remain");
+    assert!(metadata.file_type().is_socket());
+    assert_eq!(metadata.ino(), ino);
+    drop(successor);
+}
+
+#[test]
+fn concurrent_starts_leave_one_server() {
+    let dir = TempDir::new("concurrent");
+    let socket = dir.path().join("otolith.sock");
+    let stale = UnixListener::bind(&socket).unwrap();
+    drop(stale);
+
+    let args = ["--language", "en", "--idle-timeout", "5"];
+    let mut first = Server::start(&socket, args);
+    let mut second = Server::start(&socket, args);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut loser = None;
+    while Instant::now() < deadline {
+        for (index, server) in [&mut first, &mut second].into_iter().enumerate() {
+            if let Some(status) = server.child.try_wait().unwrap() {
+                let stderr = server.stderr();
+                assert!(!status.success(), "server unexpectedly succeeded");
+                assert!(stderr.contains("already in use"), "stderr: {stderr}");
+                loser = Some(index);
+                break;
+            }
+        }
+        if loser.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let loser = loser.expect("one concurrent server should refuse to start");
+    let winner = if loser == 0 { &mut second } else { &mut first };
+    winner.wait_ready();
+    let response = send(&socket, &json!({"path": "missing.wav"}));
+    assert_eq!(response["error"]["kind"], "audio", "{response}");
 }
 
 #[test]

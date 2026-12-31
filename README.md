@@ -13,7 +13,7 @@ Plan, phases, items and completion status live in the [Otolith Roadmap project](
 
 ## Audio decoding
 
-`otolith::decode_file` and `otolith::decode_bytes` decode MP3, AAC-LC (MP4/M4A), FLAC, WAV, OGG/Vorbis and WebM/Opus to mono 16 kHz `f32` samples for `Engine::transcribe`. `decode_file_with_limit` caps the decoded length and returns `Error::Limit` without buffering past the cap.
+`otolith::decode_file` and `otolith::decode_bytes` decode MP3, AAC-LC (MP4/M4A), FLAC, WAV, OGG/Vorbis and WebM/Opus to mono 16 kHz `f32` samples for `Engine::transcribe`. `decode_file_with_limit` returns `Error::Limit` once the decoded audio exceeds a sample cap; native decoding stops within about five seconds of the cap (to allow codec delay and end-padding trims) and the `ffmpeg` fallback stops reading at the cap.
 
 Opus uses the pure-Rust `symphonia-opus` decoder, which plugs into Symphonia's Ogg, WebM and MP4 demuxers and matched libopus within 1e-6 on our fixture at about the same speed. On that 1.5 s stereo clip, the alternative pure-Rust `opus-decoder` crate also matched libopus (~2e-5 max error) but decoded ~220x slower, while libopus itself requires the system library. Other formats are passed to `ffmpeg` when it is installed and on `PATH`.
 
@@ -46,7 +46,7 @@ Exit codes: `0` success, `1` I/O error, `2` usage error, `3` audio error, `4` mo
 
 `otolith serve --language en` (or `--model en-ru-uk.tzf`) keeps one process for many requests. It listens on a private Unix socket with file mode 0600, loads the selected model once on the first request and shares it across concurrent requests. It exits when idle; `--idle-timeout 0` keeps it running for Supervisor/systemd. `--language` selects the model and forces that language, matching `transcribe`; `--model` selects a model asset and detects the language among its languages unless the request gives one. `--threads` sets decoding threads.
 
-The socket path is `--socket`, else `OTOLITH_SOCKET`, else `$XDG_RUNTIME_DIR/otolith.sock`, else `~/.cache/otolith/otolith.sock`. A stale socket left by a stopped process is replaced; a live server at the same path is refused. The socket file is removed when the server exits.
+The socket path is `--socket`, else `OTOLITH_SOCKET`, else `$XDG_RUNTIME_DIR/otolith.sock`, else `~/.cache/otolith/otolith.sock`. A stale socket left by a stopped process is replaced; a live server at the same path is refused. The socket file is removed on a clean exit (idle timeout); a stale socket left by a signal or crash is replaced on the next start.
 
 Each connection sends one JSON request line and receives one JSON response line:
 
@@ -98,7 +98,7 @@ OTOLITH_MODEL_DIR=~/.cache/otolith/models MALLOC_ARENA_MAX=1 cargo test --releas
 OTOLITH_MODEL_DIR=~/.cache/otolith/models MALLOC_ARENA_MAX=1 cargo test --release -p otolith-cli -- --ignored --nocapture
 ```
 
-On glibc servers set `MALLOC_ARENA_MAX=1` (or call `mallopt(M_ARENA_MAX, 1)` in the server entry point): without it,
+On glibc servers set `MALLOC_ARENA_MAX=1` (or call `mallopt(M_ARENA_MAX, 1)` in the server entry point; `otolith serve` does this itself): without it,
 per-thread malloc arenas keep freed decode buffers and concurrent files exceed the ≤10 MiB per-file target.
 
 ## License
