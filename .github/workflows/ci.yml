@@ -23,6 +23,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --target wasm32-unknown-unknown --release -p otolith-wasm -- -D warnings
       - run: cargo test -p otolith
+      - run: cargo test -p otolith-cli
 
   engine:
     runs-on: ubuntu-latest
@@ -62,6 +63,11 @@ jobs:
           OTOLITH_MODEL_DIR="$HOME/.cache/otolith/models" \
           MALLOC_ARENA_MAX=1 \
           cargo test --release -p otolith -- --ignored --nocapture
+      - name: CLI model test
+        run: |
+          OTOLITH_MODEL_DIR="$HOME/.cache/otolith/models" \
+          MALLOC_ARENA_MAX=1 \
+          cargo test --release -p otolith-cli -- --ignored --nocapture
 
   long-audio:
     runs-on: ubuntu-latest

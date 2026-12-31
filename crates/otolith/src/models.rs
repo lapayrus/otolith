@@ -50,6 +50,17 @@ pub struct ModelAsset {
     pub languages: Vec<String>,
 }
 
+impl ModelAsset {
+    /// Whether this asset's language list covers `language`, comparing
+    /// normalized codes.
+    pub fn supports_language(&self, language: &str) -> bool {
+        let normalized = normalize_language(language);
+        self.languages
+            .iter()
+            .any(|supported| normalize_language(supported) == normalized)
+    }
+}
+
 /// The pinned model catalog parsed from root `models.json`.
 #[derive(Clone, Debug)]
 pub struct ModelCatalog {
@@ -309,6 +320,17 @@ impl ModelManager {
     /// detection and paragraph models are cached and verified.
     pub fn engine_paths(&self, language: &str) -> Result<EnginePaths, Error> {
         let asr = self.ensure_language(language)?;
+        self.shared_engine_paths(asr)
+    }
+
+    /// Ensure an asset (by archive or file name) plus the shared VAD, language
+    /// detection and paragraph models are cached and verified.
+    pub fn engine_paths_for_asset(&self, name: &str) -> Result<EnginePaths, Error> {
+        let asr = self.ensure_asset(name)?;
+        self.shared_engine_paths(asr)
+    }
+
+    fn shared_engine_paths(&self, asr: PathBuf) -> Result<EnginePaths, Error> {
         let vad = self.ensure_asset(VAD_FILE)?;
         let language = self.ensure_asset(LID_FILE)?;
         let paragraphs = self.ensure_asset(PARAGRAPHS_FILE)?;

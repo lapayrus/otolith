@@ -306,6 +306,10 @@ fn builtin_catalog_maps_languages_and_pinned_metadata() {
         catalog.asset_for_language("zh-Hans").unwrap().file,
         "zh.tzf"
     );
+    let en_fa = catalog.asset("en-fa.tzf").unwrap();
+    assert!(en_fa.supports_language("en"));
+    assert!(en_fa.supports_language("FA"));
+    assert!(!en_fa.supports_language("ru"));
     assert_eq!(
         catalog.asset_for_language("zh_hans").unwrap().file,
         "zh.tzf"
@@ -640,6 +644,11 @@ fn supports_self_hosted_directory_and_engine_paths() {
     fs::remove_dir_all(&source).unwrap();
     let cached = manager.engine_paths("en").unwrap();
     assert_eq!(cached.asr, paths.asr);
+    let by_asset = manager.engine_paths_for_asset("en-test.tzf").unwrap();
+    assert_eq!(by_asset.asr, cached.asr);
+    assert_eq!(by_asset.vad, cached.vad);
+    assert_eq!(by_asset.language, cached.language);
+    assert_eq!(by_asset.paragraphs, cached.paragraphs);
 
     let bad_source = dir.path().join("tampered-source");
     let bad_cache = dir.path().join("bad-cache");

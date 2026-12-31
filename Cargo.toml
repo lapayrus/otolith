@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/otolith",
+    "crates/otolith-cli",
     "crates/otolith-engine",
     "crates/otolith-wasm",
 ]
