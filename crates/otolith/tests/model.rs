@@ -34,31 +34,12 @@ fn engine() -> Engine {
     })
 }
 
-fn read_wav(path: &Path) -> Vec<f32> {
-    let bytes = fs::read(path).unwrap();
-    let mut pos = 12;
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        if id == b"data" {
-            let data = &bytes[pos + 8..(pos + 8 + len).min(bytes.len())];
-            return data
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0)
-                .collect();
-        }
-        pos += 8 + len + (len & 1);
-    }
-    panic!("{}: no data chunk", path.display());
-}
-
 fn english_clip() -> Vec<f32> {
     let dir = fixtures_dir();
     let line = fs::read_to_string(dir.join("en.tsv")).unwrap();
     let (file, _) = line.lines().next().unwrap().split_once('\t').unwrap();
-    read_wav(&dir.join("en").join(file))
+    let path = dir.join("en").join(file);
+    otolith::decode_file(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
 #[test]

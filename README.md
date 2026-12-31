@@ -7,8 +7,14 @@ Plan, phases, items and completion status live in the [Otolith Roadmap project](
 ## Layout
 
 - `crates/otolith-engine/` — pinned copy of tinyasr plus our patches; `NOTICE.md` lists every change.
-- `crates/otolith/` — public Rust API crate: transcription results, subtitles, custom vocabulary and language detection.
+- `crates/otolith/` — public Rust API crate: audio decoding, transcription results, subtitles, custom vocabulary and language detection.
 - `crates/otolith-wasm/` — browser build of the engine (wasm32).
+
+## Audio decoding
+
+`otolith::decode_file` and `otolith::decode_bytes` decode MP3, AAC-LC (MP4/M4A), FLAC, WAV, OGG/Vorbis and WebM/Opus to mono 16 kHz `f32` samples for `Engine::transcribe`.
+
+Opus uses the pure-Rust `symphonia-opus` decoder, which plugs into Symphonia's Ogg, WebM and MP4 demuxers and matched libopus within 1e-6 on our fixture at about the same speed. On that 1.5 s stereo clip, the alternative pure-Rust `opus-decoder` crate also matched libopus (~2e-5 max error) but decoded ~220x slower, while libopus itself requires the system library. Other formats are passed to `ffmpeg` when it is installed and on `PATH`.
 
 ## Development checks
 

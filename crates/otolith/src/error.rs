@@ -7,6 +7,8 @@ pub enum Error {
     Model(String),
     /// The language could not be resolved or is not supported by the model.
     Language(String),
+    /// An audio file could not be opened or decoded.
+    Audio(String),
 }
 
 impl fmt::Display for Error {
@@ -14,6 +16,7 @@ impl fmt::Display for Error {
         match self {
             Error::Model(message) => write!(f, "model error: {message}"),
             Error::Language(message) => write!(f, "language error: {message}"),
+            Error::Audio(message) => write!(f, "audio error: {message}"),
         }
     }
 }
