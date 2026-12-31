@@ -12,12 +12,14 @@
 mod decode;
 mod engine;
 mod error;
+mod models;
 mod result;
 mod subtitles;
 
 pub use decode::{decode_bytes, decode_file};
 pub use engine::{DetectedLanguage, Engine, EngineFiles, EnginePaths, Options};
 pub use error::Error;
+pub use models::{ModelAsset, ModelCatalog, ModelManager, ModelSource};
 pub use result::{Paragraph, Transcript, Word};
 
 /// Sample rate of all audio accepted by [`Engine::transcribe`].
