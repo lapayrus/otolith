@@ -71,10 +71,10 @@ impl ModelCatalog {
         let raw: RawManifest = serde_json::from_str(json)
             .map_err(|error| Error::Model(format!("models.json: {error}")))?;
         if !valid_base_url(&raw.source) {
-            return Err(Error::Model(format!(
-                "models.json: invalid source URL {:?}",
-                raw.source
-            )));
+            return Err(Error::Model(
+                "models.json: invalid source URL (expected http(s) without credentials, query or fragment)"
+                    .to_string(),
+            ));
         }
         if !valid_segment(&raw.revision) {
             return Err(Error::Model(format!(
@@ -131,6 +131,15 @@ impl ModelCatalog {
                     languages: raw_asset.languages,
                 },
             );
+        }
+
+        for asset in assets.values() {
+            if assets.contains_key(&asset.file) {
+                return Err(Error::Model(format!(
+                    "models.json: file name {:?} collides with an archive name",
+                    asset.file
+                )));
+            }
         }
 
         let mut language_names = Vec::with_capacity(raw.language_models.len());
@@ -256,7 +265,10 @@ impl ModelManager {
             ModelSource::Pinned => {}
             ModelSource::Mirror(url) => {
                 if !valid_base_url(url) {
-                    return Err(Error::Model(format!("invalid model mirror URL {url:?}")));
+                    return Err(Error::Model(
+                        "invalid model mirror URL (expected http(s) without credentials, query or fragment)"
+                            .to_string(),
+                    ));
                 }
             }
             ModelSource::Directory(dir) => {
@@ -309,6 +321,9 @@ impl ModelManager {
     }
 
     fn ensure(&self, asset: &ModelAsset) -> Result<PathBuf, Error> {
+        if self.cache_dir.as_os_str().is_empty() {
+            return Err(Error::Model("cache directory is empty".to_string()));
+        }
         fs::create_dir_all(&self.cache_dir).map_err(|error| {
             Error::Model(format!(
                 "cache directory {}: {error}",
@@ -403,11 +418,16 @@ fn valid_base_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
-    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
-        && !rest.is_empty()
-        && !url
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+        || rest.is_empty()
+        || url
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '?' | '#'))
+    {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    !authority.is_empty() && !authority.contains('@')
 }
 
 fn valid_segment(value: &str) -> bool {
@@ -488,6 +508,14 @@ fn hex_digest(hasher: Sha256) -> String {
 }
 
 fn verify_unpacked(packed: &Path, unpacked: &Path, asset: &ModelAsset) -> Result<(), Error> {
+    let metadata = fs::metadata(unpacked)
+        .map_err(|error| Error::Model(format!("cached model {}: {error}", unpacked.display())))?;
+    if !metadata.is_file() {
+        return Err(Error::Model(format!(
+            "cached model {} is not a file; refusing tampered model",
+            unpacked.display()
+        )));
+    }
     let packed_file = File::open(packed)
         .map_err(|error| Error::Model(format!("open model {}: {error}", packed.display())))?;
     let unpacked_file = File::open(unpacked).map_err(|error| {

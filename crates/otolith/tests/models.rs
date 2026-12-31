@@ -583,6 +583,13 @@ fn refuses_tampered_cached_models() {
         "{error}"
     );
     assert_eq!(server.requests().len(), 1);
+
+    fs::remove_file(&unpacked).unwrap();
+    fs::create_dir(&unpacked).unwrap();
+    let error = manager.ensure_language("en").unwrap_err();
+    assert!(matches!(error, Error::Model(_)));
+    assert!(error.to_string().contains("is not a file"), "{error}");
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[test]
@@ -699,6 +706,57 @@ fn supports_self_hosted_http_mirror() {
 }
 
 #[test]
+fn rejects_credentialed_urls_without_leaking_passwords() {
+    let dir = TestDir::new("credentialed-urls");
+    let fixture = Fixture::new("en-test.tzf", b"model bytes");
+    let catalog = make_catalog(
+        "http://unused.invalid",
+        "rev",
+        &[(&fixture, &["en"])],
+        &[("en", "en-test.tzf")],
+    );
+    let manager = ModelManager::with_catalog(dir.path().join("cache"), catalog);
+    let error = manager
+        .with_source(ModelSource::Mirror(
+            "https://user:secret-password@example.test".to_string(),
+        ))
+        .unwrap_err();
+    assert!(matches!(error, Error::Model(_)));
+    assert!(!error.to_string().contains("secret-password"), "{error}");
+    assert!(!error.to_string().contains("user:"), "{error}");
+
+    let json = manifest(
+        "https://user:secret-password@example.test",
+        "rev",
+        &[(&fixture, &["en"])],
+        &[("en", "en-test.tzf")],
+    );
+    let error = ModelCatalog::from_json(&json).unwrap_err();
+    assert!(matches!(error, Error::Model(_)));
+    assert!(!error.to_string().contains("secret-password"), "{error}");
+}
+
+#[test]
+fn rejects_empty_cache_directory() {
+    let name = format!("otolith-empty-cache-{}.tzf", std::process::id());
+    let fixture = Fixture::new(&name, b"model bytes");
+    let catalog = make_catalog(
+        "http://unused.invalid",
+        "rev-empty",
+        &[(&fixture, &["en"])],
+        &[("en", name.as_str())],
+    );
+    let manager = ModelManager::with_catalog(PathBuf::new(), catalog);
+    let error = manager.ensure_language("en").unwrap_err();
+    assert!(matches!(error, Error::Model(_)));
+    assert!(
+        error.to_string().contains("cache directory is empty"),
+        "{error}"
+    );
+    assert!(!Path::new(&name).exists());
+}
+
+#[test]
 fn rejects_invalid_model_manifests() {
     let fixture = Fixture::new("ok.tzf", b"model bytes");
     let good = manifest(
@@ -731,6 +789,9 @@ fn rejects_invalid_model_manifests() {
     cases.push(bad);
     let mut bad = base.clone();
     bad["assets"]["ok.tzf.gz"]["file"] = json!("C:ok.tzf");
+    cases.push(bad);
+    let mut bad = base.clone();
+    bad["assets"]["ok.tzf.gz"]["file"] = json!("ok.tzf.gz");
     cases.push(bad);
     let mut bad = base.clone();
     bad["assets"]["ok.tzf.gz"]["gzip"] = json!("other.tzf.gz");

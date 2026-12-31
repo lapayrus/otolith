@@ -22,7 +22,7 @@ Known limitation: Symphonia's MP4 demuxer does not expose AAC encoder delay, and
 
 `ModelManager` reads the pinned catalog from root `models.json` (bundled into the crate): language to model, compressed size, SHA-256 and the pinned upstream revision. `ensure_language` downloads the language's `.tzf` model into the cache once, verifies its size and SHA-256, decompresses it, and verifies the cached files again on later calls; `engine_paths` also ensures the shared VAD, `tinylid` and `tinypar` models and returns `EnginePaths` for `Engine::from_files`. Tampered or corrupt downloads and cached files are refused with a model error.
 
-Downloads go directly to the pinned source URL (or `ModelSource::Mirror` for a self-hosted server with the same `resolve/<revision>/models/<gzip>` layout, or `ModelSource::Directory` for self-hosted `.gz` archives) with no telemetry or analytics. Self-hosted files are verified against the same pinned hashes and sizes.
+Downloads go directly to the pinned source URL (or `ModelSource::Mirror` for a self-hosted HTTP(S) server without credentials, query or fragment in the base URL, using the same `resolve/<revision>/models/<gzip>` layout, or `ModelSource::Directory` for self-hosted `.gz` archives) with no telemetry or analytics. Self-hosted files are verified against the same pinned sizes and hashes.
 
 ## Development checks
 
