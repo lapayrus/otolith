@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod common;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -7,46 +9,12 @@ use std::net::TcpListener;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::{Server, TempDir, binary, write_silence_wav};
 use serde_json::{Value, json};
-
-fn binary() -> &'static str {
-    env!("CARGO_BIN_EXE_otolith")
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "otolith-serve-{label}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Server {
-    child: Child,
-    socket: PathBuf,
-}
 
 impl Server {
     fn start<I, S>(socket: &Path, args: I) -> Self
@@ -66,7 +34,7 @@ impl Server {
             .unwrap();
         Self {
             child,
-            socket: socket.to_path_buf(),
+            endpoint: socket.to_path_buf(),
         }
     }
 
@@ -77,51 +45,19 @@ impl Server {
                 let stderr = self.stderr();
                 panic!("server exited early with {status}: {stderr}");
             }
-            if let Ok(metadata) = fs::symlink_metadata(&self.socket)
+            if let Ok(metadata) = fs::symlink_metadata(&self.endpoint)
                 && metadata.file_type().is_socket()
                 && metadata.permissions().mode() & 0o777 == 0o600
-                && UnixStream::connect(&self.socket).is_ok()
+                && UnixStream::connect(&self.endpoint).is_ok()
             {
                 return;
             }
             assert!(
                 Instant::now() < deadline,
                 "server did not listen on {}",
-                self.socket.display()
+                self.endpoint.display()
             );
             thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn wait_exit(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return status;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                panic!("server did not exit");
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn stderr(&mut self) -> String {
-        let mut stderr = String::new();
-        if let Some(pipe) = self.child.stderr.as_mut() {
-            let _ = pipe.read_to_string(&mut stderr);
-        }
-        stderr
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
         }
     }
 }
@@ -144,26 +80,6 @@ fn send_line(socket: &Path, line: &str) -> Value {
 
 fn send(socket: &Path, request: &Value) -> Value {
     send_line(socket, &request.to_string())
-}
-
-fn write_silence_wav(path: &Path, seconds: f32) {
-    let samples = (seconds * 16_000.0) as u32;
-    let data_size = samples * 2;
-    let mut wav = Vec::with_capacity(44 + data_size as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data_size).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&16_000u32.to_le_bytes());
-    wav.extend_from_slice(&(16_000u32 * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_size.to_le_bytes());
-    wav.resize(44 + data_size as usize, 0);
-    fs::write(path, wav).unwrap();
 }
 
 #[test]
@@ -207,7 +123,7 @@ fn uses_otolith_socket_env_before_xdg_runtime_dir() {
         .unwrap();
     let mut server = Server {
         child,
-        socket: env_socket.clone(),
+        endpoint: env_socket.clone(),
     };
     server.wait_ready();
     assert!(!runtime.join("otolith.sock").exists());

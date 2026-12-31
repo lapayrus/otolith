@@ -61,7 +61,7 @@ jobs:
         run: |
           target_key=${target//-/_}
           export "CC_${target_key}=musl-gcc"
-          export "CARGO_TARGET_${target^^}_LINKER=musl-gcc"
+          export "CARGO_TARGET_${target_key^^}_LINKER=musl-gcc"
           cargo build --release --locked --target "${{ matrix.target }}" -p otolith-cli
           "./target/${{ matrix.target }}/release/otolith" --version
         env:
