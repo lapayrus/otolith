@@ -118,6 +118,24 @@ fn opus_trims_encoder_delay_and_padding() {
 }
 
 #[test]
+fn decodes_fragmented_and_multitrack_mp4_opus() {
+    let dir = audio_dir();
+    let wav = decode_file(dir.join("sample.wav")).unwrap();
+    for name in ["sample-fragmented.mp4", "sample-multitrack.mp4"] {
+        let path = dir.join(name);
+        let bytes = fs::read(&path).unwrap();
+        let from_file = decode_file(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let from_bytes =
+            decode_bytes(&bytes).unwrap_or_else(|error| panic!("{name} bytes: {error}"));
+        for samples in [&from_file, &from_bytes] {
+            let delta = samples.len().abs_diff(EXPECTED_SAMPLES);
+            assert!(delta <= 300, "{name}: {} samples", samples.len());
+            assert!(correlation(&wav, samples) > 0.99, "{name}: misaligned");
+        }
+    }
+}
+
+#[test]
 fn decodes_webm_without_declared_duration() {
     let dir = audio_dir();
     let wav = decode_file(dir.join("sample.wav")).unwrap();

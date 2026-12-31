@@ -16,6 +16,8 @@ Plan, phases, items and completion status live in the [Otolith Roadmap project](
 
 Opus uses the pure-Rust `symphonia-opus` decoder, which plugs into Symphonia's Ogg, WebM and MP4 demuxers and matched libopus within 1e-6 on our fixture at about the same speed. On that 1.5 s stereo clip, the alternative pure-Rust `opus-decoder` crate also matched libopus (~2e-5 max error) but decoded ~220x slower, while libopus itself requires the system library. Other formats are passed to `ffmpeg` when it is installed and on `PATH`.
 
+Known limitation: Symphonia's MP4 demuxer does not expose AAC encoder delay, and for fragmented or multi-track MP4 files it does not expose a per-track Opus end duration, so AAC-LC and those MP4 Opus files can keep a few tens of milliseconds of codec padding.
+
 ## Development checks
 
 Tests, lint and builds need the wasm target once:
