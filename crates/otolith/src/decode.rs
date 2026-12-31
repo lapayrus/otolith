@@ -145,7 +145,9 @@ fn decode_native(
             return Err("audio format changes mid-stream".to_string());
         }
         let mut keep = buffer.frames();
-        if let Some(valid_frames) = frames_for_duration(packet.dur, time_base, rate) {
+        if !packet.dur.is_zero()
+            && let Some(valid_frames) = frames_for_duration(packet.dur, time_base, rate)
+        {
             keep = keep.min(valid_frames);
         }
         if keep == 0 {
@@ -160,21 +162,22 @@ fn decode_native(
         }
     }
 
-    if rate != 0 {
-        let pre_skip = if params.codec == CODEC_ID_OPUS {
-            match delay {
-                Some(delay) => frames_for_duration(Duration::from(delay), time_base, rate)
-                    .unwrap_or(delay as usize),
-                None => opus_pre_skip(&params)
-                    .map(|samples| samples as u64 * rate as u64 / 48_000)
-                    .map_or(0, |samples| samples as usize),
-            }
-        } else {
-            0
-        };
-        let trim = pre_skip.min(mono.len());
-        mono.drain(..trim);
+    if rate == 0 {
+        return Err("no decodable audio".to_string());
     }
+    let pre_skip = if params.codec == CODEC_ID_OPUS {
+        match delay {
+            Some(delay) => frames_for_duration(Duration::from(delay), time_base, rate)
+                .unwrap_or(delay as usize),
+            None => opus_pre_skip(&params)
+                .map(|samples| samples as u64 * rate as u64 / 48_000)
+                .map_or(0, |samples| samples as usize),
+        }
+    } else {
+        0
+    };
+    let trim = pre_skip.min(mono.len());
+    mono.drain(..trim);
 
     resample(mono, rate).map(sanitize)
 }
@@ -308,7 +311,11 @@ fn write_temp_file(bytes: &[u8]) -> std::io::Result<TempFile> {
         }
         match options.open(&path) {
             Ok(mut file) => {
-                file.write_all(bytes)?;
+                if let Err(error) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(error);
+                }
                 return Ok(TempFile { path });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -343,5 +350,20 @@ mod tests {
     fn rejects_out_of_range_sample_rate() {
         assert!(resample(vec![0.0], 1).is_err());
         assert!(resample(vec![0.0], 4_000_000_000).is_err());
+    }
+
+    #[test]
+    fn writes_private_temp_file_and_removes_it() {
+        let temp = write_temp_file(b"audio").unwrap();
+        let path = temp.path.clone();
+        assert!(path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        drop(temp);
+        assert!(!path.exists());
     }
 }

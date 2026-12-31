@@ -17,6 +17,21 @@ fn ffmpeg_installed() -> bool {
         .is_ok()
 }
 
+fn correlation(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    let mut dot = 0f64;
+    let mut aa = 0f64;
+    let mut bb = 0f64;
+    for i in 0..n {
+        let x = f64::from(a[i]);
+        let y = f64::from(b[i]);
+        dot += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    dot / (aa.sqrt() * bb.sqrt())
+}
+
 fn check_clip(name: &str, samples: &[f32]) {
     let delta = samples.len().abs_diff(EXPECTED_SAMPLES);
     assert!(delta <= 700, "{name}: {} samples", samples.len());
@@ -69,6 +84,34 @@ fn uses_ffmpeg_fallback_for_other_formats() {
         }
         Err(error) => panic!("wma bytes decode failed: {error}"),
     }
+}
+
+#[test]
+fn opus_trims_encoder_delay_and_padding() {
+    let dir = audio_dir();
+    let wav = decode_file(dir.join("sample.wav")).unwrap();
+    for (name, max_delta) in [("sample.opus", 0), ("sample.webm", 8)] {
+        let samples = decode_file(dir.join(name)).unwrap();
+        let delta = samples.len().abs_diff(EXPECTED_SAMPLES);
+        assert!(delta <= max_delta, "{name}: {} samples", samples.len());
+        assert!(correlation(&wav, &samples) > 0.99, "{name}: misaligned");
+    }
+}
+
+#[test]
+fn decodes_webm_without_declared_duration() {
+    let dir = audio_dir();
+    let wav = decode_file(dir.join("sample.wav")).unwrap();
+    let samples = decode_file(dir.join("sample-no-duration.webm")).unwrap();
+    assert!(samples.len() > 23_000, "{} samples", samples.len());
+    assert!(correlation(&wav, &samples) > 0.99, "misaligned");
+}
+
+#[test]
+fn truncated_audio_returns_error() {
+    let bytes = fs::read(audio_dir().join("sample.mp3")).unwrap();
+    let error = decode_bytes(&bytes[..500]).unwrap_err();
+    assert!(matches!(error, Error::Audio(_)));
 }
 
 #[test]
