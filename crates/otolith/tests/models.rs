@@ -181,6 +181,9 @@ impl TestServer {
             while !stop_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // On Windows (and macOS) an accepted socket can inherit the listener's
+                        // nonblocking mode; clear it before reading or writing the response.
+                        stream.set_nonblocking(false).unwrap();
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                         let (request_line, headers) = read_request(&mut stream);

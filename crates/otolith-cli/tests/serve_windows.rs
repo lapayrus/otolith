@@ -4,8 +4,10 @@ mod common;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -13,6 +15,14 @@ use std::time::{Duration, Instant};
 
 use common::{Server, TempDir, binary, write_silence_wav};
 use serde_json::{Value, json};
+use windows_sys::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSidToSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+};
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, EqualSid, GetAce, PSID,
+};
+use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
 fn pipe_path(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -187,6 +197,94 @@ fn times_out_idle_request_and_answers_next_request() {
 
     let next = send(&pipe, &json!({"path": "missing.wav"}));
     assert_eq!(next["error"]["kind"], "audio", "{next}");
+}
+
+#[test]
+fn survives_connect_and_disconnect_probes() {
+    let pipe = pipe_path("probes");
+    let mut server = Server::start(&pipe, &["--language", "en", "--idle-timeout", "5"]);
+    server.wait_ready();
+
+    for _ in 0..8 {
+        drop(connect(&pipe));
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let response = send(&pipe, &json!({"path": "missing.wav"}));
+    assert_eq!(response["error"]["kind"], "audio", "{response}");
+    assert!(
+        server.child.try_wait().unwrap().is_none(),
+        "server exited after a connect/disconnect probe"
+    );
+}
+
+fn sid(text: &str) -> PSID {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sid: PSID = null_mut();
+    // SAFETY: `wide` is NUL-terminated and `sid` receives a LocalAlloc'd SID.
+    let result = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
+    assert_ne!(result, 0, "convert SID {text}");
+    sid
+}
+
+#[test]
+fn pipe_acl_grants_only_owner_rights() {
+    let pipe = pipe_path("acl");
+    let mut server = Server::start(&pipe, &["--language", "en", "--idle-timeout", "5"]);
+    server.wait_ready();
+    let stream = connect(&pipe);
+    let handle = stream.as_raw_handle() as HANDLE;
+
+    let mut dacl = null_mut();
+    let mut sd = null_mut();
+    let mut owner = null_mut();
+    let mut group = null_mut();
+    let mut sacl = null_mut();
+    // SAFETY: `handle` is an open pipe handle and the out pointers are valid.
+    let result = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            &mut owner,
+            &mut group,
+            &mut dacl,
+            &mut sacl,
+            &mut sd,
+        )
+    };
+    assert_eq!(result, 0, "GetSecurityInfo failed with {result}");
+    assert!(!dacl.is_null(), "pipe has no DACL");
+
+    // SAFETY: GetSecurityInfo returned a valid ACL pointer; it lives until LocalFree(sd).
+    let acl = unsafe { &*dacl };
+    assert_eq!(acl.AceCount, 1, "pipe DACL must have exactly one entry");
+
+    let mut ace = null_mut();
+    // SAFETY: the ACL is valid and index 0 is within AceCount.
+    let result = unsafe { GetAce(dacl, 0, &mut ace) };
+    assert_ne!(result, 0, "GetAce failed");
+    // SAFETY: `ace` points at a valid ACE inside the ACL.
+    let header = unsafe { &*(ace as *const ACE_HEADER) };
+    assert_eq!(u32::from(header.AceType), ACCESS_ALLOWED_ACE_TYPE);
+    // SAFETY: an ACCESS_ALLOWED_ACE starts with the checked ACE header; SidStart is inline.
+    let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+    let ace_sid = std::ptr::addr_of!(allowed.SidStart) as PSID;
+
+    let owner_rights = sid("S-1-3-4");
+    let everyone = sid("S-1-1-0");
+    // SAFETY: all three pointers are valid SIDs.
+    let is_owner_rights = unsafe { EqualSid(ace_sid, owner_rights) };
+    // SAFETY: both pointers are valid SIDs.
+    let is_everyone = unsafe { EqualSid(ace_sid, everyone) };
+    // SAFETY: these SIDs came from ConvertStringSidToSidW; `sd` came from GetSecurityInfo.
+    unsafe {
+        LocalFree(owner_rights as HLOCAL);
+        LocalFree(everyone as HLOCAL);
+        LocalFree(sd as HLOCAL);
+    }
+    assert_ne!(is_owner_rights, 0, "pipe DACL is not an owner-rights ACE");
+    assert_eq!(is_everyone, 0, "pipe DACL grants access to Everyone");
 }
 
 #[test]

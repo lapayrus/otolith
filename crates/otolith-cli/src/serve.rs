@@ -738,8 +738,9 @@ mod windows {
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
-        HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+        ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -1080,7 +1081,9 @@ mod windows {
         }
         let error = io::Error::last_os_error();
         match error.raw_os_error().map(|code| code as u32) {
-            Some(ERROR_PIPE_CONNECTED) => Ok(()),
+            // A peer that connected and closed before ConnectNamedPipe ran is harmless:
+            // hand the disconnected instance to the handler, which reads EOF and drops it.
+            Some(ERROR_PIPE_CONNECTED | ERROR_NO_DATA) => Ok(()),
             Some(ERROR_IO_PENDING) => {
                 // SAFETY: event belongs to this call; overlapped stays live while waiting.
                 let wait =
