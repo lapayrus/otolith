@@ -37,8 +37,11 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup component add clippy
-      - run: cargo test -p otolith -p otolith-cli
-      - run: cargo clippy -p otolith -p otolith-cli --all-targets -- -D warnings
+      - run: cargo test -p otolith
+      - if: ${{ !cancelled() }}
+        run: cargo test -p otolith-cli
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p otolith -p otolith-cli --all-targets -- -D warnings
 
   linux-musl:
     strategy:

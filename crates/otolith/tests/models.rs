@@ -182,7 +182,7 @@ impl TestServer {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                         let (request_line, headers) = read_request(&mut stream);
                         let path = request_line
                             .split_whitespace()
@@ -214,6 +214,15 @@ impl TestServer {
                         let _ = stream.write_all(head.as_bytes());
                         let _ = stream.write_all(&response.body);
                         let _ = stream.flush();
+                        // Send FIN after the body is queued, then wait for the client to close so
+                        // Windows cannot reset the connection while the response is still in flight.
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        let mut drain = [0u8; 1024];
+                        while let Ok(read) = stream.read(&mut drain) {
+                            if read == 0 {
+                                break;
+                            }
+                        }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
