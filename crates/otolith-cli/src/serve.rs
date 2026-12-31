@@ -212,14 +212,25 @@ mod unix {
     }
 
     fn open_socket_lock(lock_path: &Path) -> io::Result<File> {
-        OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(lock_path)
+            .open(lock_path)?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid has no preconditions and only reads process credentials.
+        let euid = unsafe { libc::geteuid() };
+        if !metadata.is_file() || metadata.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "socket lock is not a regular file owned by the current user",
+            ));
+        }
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        Ok(file)
     }
 
     pub(crate) fn serve(args: ServeArgs, model_options: &ModelOptions) -> Result<(), CliError> {

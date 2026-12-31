@@ -240,6 +240,41 @@ fn refuses_symlinked_socket_lock() {
 }
 
 #[test]
+fn tightens_existing_socket_lock_permissions() {
+    let dir = TempDir::new("lock-mode");
+    let socket = dir.path().join("otolith.sock");
+    let lock = dir.path().join(".otolith.sock.lock");
+    fs::write(&lock, b"").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut server = Server::start(&socket, ["--language", "en", "--idle-timeout", "5"]);
+    server.wait_ready();
+
+    let metadata = fs::symlink_metadata(&lock).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn refuses_non_socket_at_socket_path() {
+    let dir = TempDir::new("not-socket");
+    let socket = dir.path().join("otolith.sock");
+    fs::write(&socket, b"keep me").unwrap();
+    let output = Command::new(binary())
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .args(["--language", "en"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("exists and is not a socket"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(fs::read(&socket).unwrap(), b"keep me");
+}
+
+#[test]
 fn idle_timeout_zero_keeps_server_running() {
     let dir = TempDir::new("idle-zero");
     let socket = dir.path().join("otolith.sock");
