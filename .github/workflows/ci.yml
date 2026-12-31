@@ -42,6 +42,13 @@ jobs:
         run: cargo test -p otolith-cli
       - if: ${{ !cancelled() }}
         run: cargo clippy -p otolith -p otolith-cli --all-targets -- -D warnings
+      - name: Build Windows release binary with static CRT
+        if: ${{ !cancelled() && matrix.os == 'windows-latest' }}
+        shell: bash
+        run: |
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --release --locked -p otolith-cli
+          ./target/release/otolith.exe --version
 
   linux-musl:
     strategy:
