@@ -105,6 +105,25 @@ async function waitForTranscript(page: Page, pattern: RegExp, timeout = 60_000):
   );
 }
 
+async function useFailingHelper(context: BrowserContext): Promise<void> {
+  await context.route("**/worker.js", async (route) => {
+    const source = fs
+      .readFileSync(path.join(dist, "worker.js"), "utf8")
+      .replace('"./wasm-helper.js"', '"./wasm-helper-fail.js"');
+    assert.match(source, /wasm-helper-fail/);
+    await route.fulfill({
+      status: 200,
+      headers: {
+        "content-type": "text/javascript",
+        "cross-origin-resource-policy": "same-origin",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-embedder-policy": "require-corp",
+      },
+      body: source,
+    });
+  });
+}
+
 before(async () => {
   failingHelperSource = fs
     .readFileSync(path.join(dist, "wasm-helper.js"), "utf8")
@@ -361,22 +380,7 @@ test("a failing threaded helper rejects instead of hanging", async (t: TestConte
   }
   const { context } = await newContext();
   try {
-    await context.route("**/worker.js", async (route) => {
-      const source = fs
-        .readFileSync(path.join(dist, "worker.js"), "utf8")
-        .replace('"./wasm-helper.js"', '"./wasm-helper-fail.js"');
-      assert.match(source, /wasm-helper-fail/);
-      await route.fulfill({
-        status: 200,
-        headers: {
-          "content-type": "text/javascript",
-          "cross-origin-resource-policy": "same-origin",
-          "cross-origin-opener-policy": "same-origin",
-          "cross-origin-embedder-policy": "require-corp",
-        },
-        body: source,
-      });
-    });
+    await useFailingHelper(context);
     const page = await context.newPage();
     page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
     await page.goto(`${baseUrl}/`);
@@ -396,6 +400,127 @@ test("a failing threaded helper rejects instead of hanging", async (t: TestConte
       return { message };
     });
     assert.match(result.message, /threaded wasm helper failed|helper boom/);
+  } finally {
+    await context.close();
+  }
+});
+
+test("a helper failure during live microphone stops capture and reports once", async (t: TestContext) => {
+  const threaded = ["otolith-mt.wasm", "otolith-mt-relaxed.wasm"].every((name) =>
+    fs.existsSync(path.join(dist, name)),
+  );
+  if (!threaded) {
+    t.skip("threaded wasm not built; run npm run build:threads");
+    return;
+  }
+  const { context } = await newContext({ trackMicrophones: true });
+  try {
+    await useFailingHelper(context);
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        threads: 2,
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
+      });
+      await client.startMicrophone("en");
+      for (let i = 0; i < 200 && !states.includes("error"); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const trackStates = globalThis.__micStreams.flatMap((stream) =>
+        stream.getTracks().map((track) => track.readyState),
+      );
+      const transcript = await client.stopMicrophone();
+      await client.close();
+      return { states, errors, trackStates, text: transcript.text };
+    });
+    assert.equal(result.states.includes("listening"), true, result.states.join(","));
+    assert.equal(result.states.includes("error"), true, result.states.join(","));
+    assert.equal(result.errors.length, 1, JSON.stringify(result.errors));
+    assert.match(result.errors[0] ?? "", /threaded wasm helper failed|helper boom/);
+    assert.ok(result.trackStates.length > 0);
+    assert.ok(result.trackStates.every((state) => state === "ended"), result.trackStates.join(","));
+  } finally {
+    await context.close();
+  }
+});
+
+test("decodeAudioFile resamples 48 kHz stereo to mono 16 kHz and averages channels", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { decodeAudioFile } = await import("/index.js");
+      const frames = 4800;
+      const buffer = new ArrayBuffer(44 + frames * 4);
+      const view = new DataView(buffer);
+      const text = (offset: number, value: string) => {
+        for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i));
+      };
+      text(0, "RIFF");
+      view.setUint32(4, 36 + frames * 4, true);
+      text(8, "WAVEfmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 2, true);
+      view.setUint32(24, 48000, true);
+      view.setUint32(28, 48000 * 4, true);
+      view.setUint16(32, 4, true);
+      view.setUint16(34, 16, true);
+      text(36, "data");
+      view.setUint32(40, frames * 4, true);
+      for (let i = 0; i < frames; i++) {
+        view.setInt16(44 + i * 4, 16384, true);
+        view.setInt16(46 + i * 4, 0, true);
+      }
+      const samples = await decodeAudioFile(new Blob([buffer], { type: "audio/wav" }));
+      const start = Math.floor(samples.length * 0.25);
+      const end = Math.floor(samples.length * 0.75);
+      let sum = 0;
+      for (let i = start; i < end; i++) sum += samples[i] ?? 0;
+      return { length: samples.length, middle: sum / (end - start) };
+    });
+    assert.ok(Math.abs(result.length - 1600) <= 2, `decoded ${result.length} samples`);
+    assert.ok(Math.abs(result.middle - 0.25) < 0.01, `mixed channel value ${result.middle}`);
+  } finally {
+    await context.close();
+  }
+});
+
+test("prepare rejects while a file transcription is active", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const client = new OtolithClient({ idleTimeoutMs: 0 });
+      try {
+        const blob = await (await fetch("/fixture.wav")).blob();
+        const file = client.transcribeFile(blob, "en");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        let message = "";
+        try {
+          await client.prepare("ru");
+        } catch (error) {
+          message = error instanceof Error ? error.message : String(error);
+        }
+        const transcript = await file;
+        return { message, text: transcript.text };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.match(result.message, /wait for the file transcription/);
+    assert.match(result.text, /local beer/i);
   } finally {
     await context.close();
   }

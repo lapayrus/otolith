@@ -530,7 +530,18 @@ scope.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
         break;
       }
       case "session-push": {
-        pushSession(message.samples);
+        try {
+          pushSession(message.samples);
+        } catch (error) {
+          if (wasm && sessionPtr) {
+            const session = sessionPtr;
+            sessionPtr = 0;
+            try {
+              wasm.tinyasr_session_free(session);
+            } catch {}
+          }
+          throw error;
+        }
         break;
       }
       case "session-stop": {
