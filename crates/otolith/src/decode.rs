@@ -186,7 +186,6 @@ fn decode_native(
         return Err("no decodable audio".to_string());
     }
     if !fine_timebase
-        && params.codec == CODEC_ID_OPUS
         && last_packet_start < mono.len()
         && !last_packet_dur.is_zero()
         && let Some(valid_frames) = frames_for_duration(last_packet_dur, time_base, rate)
@@ -552,8 +551,8 @@ mod tests {
             ("sample.mp4", 0, true),
             ("sample-fragmented.mp4", 300, true),
             ("sample-multitrack.mp4", 300, true),
-            ("sample-2.5ms.webm", 300, true),
-            ("sample-vorbis.webm", 300, true),
+            ("sample-2.5ms.webm", 8, true),
+            ("sample-vorbis.webm", 8, true),
         ] {
             let samples = native_fixture(name);
             let delta = samples.len().abs_diff(24_000);

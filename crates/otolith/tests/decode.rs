@@ -143,7 +143,7 @@ fn decodes_webm_opus_with_short_packets() {
     let bytes = fs::read(&path).unwrap();
     for samples in [decode_file(&path).unwrap(), decode_bytes(&bytes).unwrap()] {
         let delta = samples.len().abs_diff(EXPECTED_SAMPLES);
-        assert!(delta <= 300, "{} samples", samples.len());
+        assert!(delta <= 8, "{} samples", samples.len());
         assert!(correlation(&wav, &samples) > 0.99, "misaligned");
     }
 }
@@ -154,7 +154,7 @@ fn decodes_webm_vorbis() {
     let wav = decode_file(dir.join("sample.wav")).unwrap();
     let samples = decode_file(dir.join("sample-vorbis.webm")).unwrap();
     let delta = samples.len().abs_diff(EXPECTED_SAMPLES);
-    assert!(delta <= 300, "{} samples", samples.len());
+    assert!(delta <= 8, "{} samples", samples.len());
     assert!(correlation(&wav, &samples) > 0.99, "misaligned");
 }
 
