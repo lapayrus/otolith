@@ -39,12 +39,12 @@ function probeDuration(file: Blob): Promise<number | null> {
   });
 }
 
-/** Decode an audio file to mono 16 kHz float samples in [-1, 1] at the 16 kHz rate without a device-rate copy. */
-export async function decodeAudioFile(
+/** Validate a file's byte size and probed duration before decoding or loading a model. */
+export async function checkAudioFileLimits(
   file: Blob,
   maxSeconds = DEFAULT_MAX_FILE_SECONDS,
   maxBytes = DEFAULT_MAX_FILE_BYTES,
-): Promise<Float32Array> {
+): Promise<void> {
   if (file.size > maxBytes) {
     throw new Error(`audio file is ${file.size} bytes, larger than the ${maxBytes} byte limit`);
   }
@@ -54,6 +54,15 @@ export async function decodeAudioFile(
       `audio is ${probed.toFixed(1)} seconds, longer than the ${maxSeconds} second limit`,
     );
   }
+}
+
+/** Decode an audio file to mono 16 kHz float samples in [-1, 1] at the 16 kHz rate without a device-rate copy. */
+export async function decodeAudioFile(
+  file: Blob,
+  maxSeconds = DEFAULT_MAX_FILE_SECONDS,
+  maxBytes = DEFAULT_MAX_FILE_BYTES,
+): Promise<Float32Array> {
+  await checkAudioFileLimits(file, maxSeconds, maxBytes);
   const context = new OfflineAudioContext(1, 1, SAMPLE_RATE);
   const decoded = await context.decodeAudioData(await file.arrayBuffer());
   if (decoded.duration > maxSeconds) {

@@ -25,7 +25,8 @@ await build({
 
 // Declarations for package consumers.
 await import("node:child_process").then(({ execFileSync }) =>
-  execFileSync(path.join(web, "node_modules/.bin/tsc"), [
+  execFileSync(process.execPath, [
+    path.join(web, "node_modules", "typescript", "bin", "tsc"),
     "--emitDeclarationOnly",
     "--declaration",
     "--outDir",

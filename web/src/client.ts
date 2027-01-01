@@ -1,4 +1,9 @@
-import { decodeAudioFile, DEFAULT_MAX_FILE_SECONDS, formatWords } from "./audio";
+import {
+  checkAudioFileLimits,
+  decodeAudioFile,
+  DEFAULT_MAX_FILE_SECONDS,
+  formatWords,
+} from "./audio";
 import { assetForLanguage } from "./model-cache";
 import type { EngineEvent, WorkerRequest, WorkerResponse } from "./protocol";
 import type {
@@ -361,7 +366,7 @@ export class OtolithClient {
           this.state !== "error" &&
           this.state !== "ready" &&
           this.state !== "idle" &&
-          this.inFlight === 0
+          (this.inFlight === 0 || this.state === "listening")
         ) {
           this.emitState(this.worker && this.workerReady ? "ready" : "idle");
         }
@@ -378,6 +383,8 @@ export class OtolithClient {
     const epoch = this.operationEpoch;
     this.transcribingFile = true;
     try {
+      await checkAudioFileLimits(file, this.maxFileSeconds, this.maxFileBytes);
+      this.checkCancelled(closeToken, epoch);
       if (this.micActive || this.mic || this.micStopPromise) await this.stopMicrophone();
       this.checkCancelled(closeToken, epoch);
       this.resetTranscript(language);
@@ -802,7 +809,7 @@ export class OtolithClient {
       this.idleTimer = null;
       if (this.inFlight > 0 || this.micActive || !this.worker) return;
       this.terminateWorker();
-      this.emitState("idle");
+      if (this.state !== "idle") this.emitState("idle");
     }, this.idleTimeoutMs);
   }
 
