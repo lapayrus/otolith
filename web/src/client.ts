@@ -23,6 +23,11 @@ interface Pending {
   reject: (error: Error) => void;
 }
 
+interface MicStartSlot {
+  released: boolean;
+  closeToken: number;
+}
+
 interface OpenMic {
   context: AudioContext;
   stop(): Promise<void>;
@@ -100,7 +105,7 @@ export class OtolithClient {
   private micGeneration = 0;
   private micStopPromise: Promise<Transcript> | null = null;
   private micStopCount = 0;
-  private micStartSlot: { released: boolean } | null = null;
+  private micStartSlot: MicStartSlot | null = null;
   private micSessionId: number | null = null;
   private pendingMicChunks: Float32Array[] = [];
   private pendingMicSamples = 0;
@@ -169,7 +174,7 @@ export class OtolithClient {
       if (closeToken === this.closeCount) this.reportFailure(err);
       throw err;
     } finally {
-      this.finishOperation();
+      this.finishOperation(closeToken);
     }
   }
 
@@ -212,7 +217,7 @@ export class OtolithClient {
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
     this.resetTranscript(language);
-    const slot = { released: false };
+    const slot: MicStartSlot = { released: false, closeToken };
     this.micStartSlot = slot;
     this.inFlight++;
     this.clearIdleTimer();
@@ -243,7 +248,7 @@ export class OtolithClient {
     context: AudioContext,
     closeToken: number,
     closeContext: () => Promise<void>,
-    slot: { released: boolean },
+    slot: MicStartSlot,
   ): Promise<void> {
     let ownedMic: OpenMic | null = null;
     const stopOwned = async () => {
@@ -285,6 +290,7 @@ export class OtolithClient {
       for (const chunk of buffered) this.postChunk(chunk);
       this.emitState("listening");
     } catch (error) {
+      const err = asError(error);
       if (generation !== this.micGeneration) {
         if (ownedMic) await stopOwned();
         else await closeContext();
@@ -300,8 +306,17 @@ export class OtolithClient {
       this.pendingMicSamples = 0;
       if (ownedMic) await stopOwned();
       else await closeContext();
-      const err = asError(error);
+      if (generation !== this.micGeneration) {
+        if (this.micStartSlot !== slot) this.releaseMicStartSlot(slot, false);
+        if (closeToken !== this.closeCount) throw new Error("client closed");
+        if (this.state === "error") {
+          throw this.operationError ?? new Error("worker failed");
+        }
+        return;
+      }
+      this.releaseMicStartSlot(slot, false);
       this.reportFailure(err);
+      this.scheduleIdle();
       throw err;
     } finally {
       if (generation === this.micGeneration) this.releaseMicStartSlot(slot);
@@ -436,11 +451,13 @@ export class OtolithClient {
       } catch (error) {
         const err = asError(error);
         if (closeToken === this.closeCount && epoch === this.operationEpoch) {
+          this.transcribingFile = false;
+          fileFinished = true;
           this.reportFailure(err);
         }
         throw err;
       } finally {
-        this.finishOperation();
+        this.finishOperation(closeToken);
       }
     } finally {
       if (
@@ -479,13 +496,14 @@ export class OtolithClient {
       }
       return stats;
     } finally {
-      this.finishOperation();
+      this.finishOperation(closeToken);
     }
   }
 
   /** Stop capture, terminate the worker and release its wasm memory. */
   async close(): Promise<void> {
     this.closeCount++;
+    this.inFlight = 0;
     this.clearIdleTimer();
     this.micGeneration++;
     const startSlot = this.micStartSlot;
@@ -795,14 +813,22 @@ export class OtolithClient {
     this.pending.clear();
   }
 
-  private releaseMicStartSlot(slot: { released: boolean }): void {
+  private releaseMicStartSlot(slot: MicStartSlot, emitState = true): void {
     if (slot.released) return;
     slot.released = true;
     if (this.micStartSlot === slot) this.micStartSlot = null;
-    this.finishOperation();
+    if (emitState) {
+      this.finishOperation(slot.closeToken);
+      return;
+    }
+    if (slot.closeToken === this.closeCount) {
+      this.inFlight = Math.max(0, this.inFlight - 1);
+    }
+    this.scheduleIdle();
   }
 
-  private finishOperation(): void {
+  private finishOperation(closeToken = this.closeCount): void {
+    if (closeToken !== this.closeCount) return;
     this.inFlight = Math.max(0, this.inFlight - 1);
     if (this.inFlight === 0 && !this.micActive && this.state === "preparing") {
       this.emitState(this.worker && this.workerReady ? "ready" : "idle");
