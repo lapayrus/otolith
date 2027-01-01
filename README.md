@@ -11,6 +11,7 @@ Plan, phases, items and completion status live in the [Otolith Roadmap project](
 - `crates/otolith-cli/` — `otolith` binary: `transcribe`, `models` and `serve` commands.
 - `crates/otolith-wasm/` — browser build of the engine (wasm32).
 - `web/` — TypeScript browser package (`otolith`): Web Worker engine, microphone/file capture, model cache and an accessible unstyled `<otolith-transcriber>` element.
+- `packages/laravel/` — Composer package (`otolith/laravel`, mirrored to `lapayrus/otolith-laravel`): Blade and Livewire microphone/file components.
 
 ## Audio decoding
 
@@ -86,6 +87,21 @@ const { text } = await client.transcribeFile(file, "en");
 
 Threads are opt-in (`threads` option or attribute): they need the threaded wasm build (`npm run build:threads`, which uses nightly Rust with `rust-src`) and a cross-origin isolated page (`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers). Keep those headers opt-in because they can break embeds.
 
+## Laravel
+
+`packages/laravel/` provides accessible, unstyled Blade and Livewire components backed by the same browser package. Publish the browser runtime once with `php artisan vendor:publish --tag=otolith-assets`, then use:
+
+```blade
+<x-otolith::mic name="notes" lang="en" />
+<x-otolith::mic wire:model="notes" lang="hi" />
+<x-otolith::file name="transcript" lang="en" />
+<x-otolith::file wire:model="transcript" lang="en" />
+```
+
+`name` posts the transcript through a hidden field; `wire:model` binds it to Livewire (the hidden field fires `input` while text changes and `change` for the final transcript). Each component shows live partial text in an `aria-live="polite"` region with a `role="status"` progress line and no inline styles. See [`packages/laravel/README.md`](packages/laravel/README.md) for details.
+
+**Browser text is untrusted user input.** It is produced on the visitor's device, can be forged there, and must be validated, length-limited and escaped on the server like any request field before storing or rendering it. The components do not validate transcript content.
+
 ## Releases and platforms
 
 Pushing a `v<version>` tag matching the `otolith-cli` crate version runs `.github/workflows/release.yml`, which builds and publishes a draft-then-final GitHub release with these targets:
@@ -116,9 +132,11 @@ cargo test -p otolith-cli
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
 RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
 cd web && npm ci && npm run typecheck && npm test
+cd web && npm run build && npm run build:laravel
+cd ../packages/laravel && composer update && vendor/bin/phpunit
 ```
 
-`npm test` in `web/` builds the wasm variants and bundles the package, then runs Node unit tests and Chrome browser tests against the pinned models (fetch `en-ru-uk.tzf.gz`, `ar.tzf.gz`, `silero_vad.onnx.gz` and `tinypar.tpar.gz` first). Install nightly with `rustup toolchain install nightly --component rust-src` and run `npm run build:threads` before the tests to also build and test the opt-in threaded wasm modules.
+`npm test` in `web/` builds the wasm variants and bundles the package, then runs Node unit tests and Chrome browser tests against the pinned models (fetch `en-ru-uk.tzf.gz`, `ar.tzf.gz`, `silero_vad.onnx.gz` and `tinypar.tpar.gz` first). Install nightly with `rustup toolchain install nightly --component rust-src` and run `npm run build:threads` before the tests to also build and test the opt-in threaded wasm modules. `npm run build:laravel` copies the browser runtime into `packages/laravel/resources/dist`, which is committed because Composer downloads do not run npm.
 
 Models are not committed. Fetch pinned, SHA-256-checked models into a cache directory:
 

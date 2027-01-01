@@ -117,6 +117,34 @@ jobs:
         working-directory: web
       - run: npm test
         working-directory: web
+      - name: Check Laravel assets match the web build
+        run: |
+          npm run build:laravel
+          git diff --exit-code -- \
+            ../packages/laravel/resources/dist/index.js \
+            ../packages/laravel/resources/dist/worker.js \
+            ../packages/laravel/resources/dist/mic-worklet.js \
+            ../packages/laravel/resources/dist/wasm-helper.js
+          test -s ../packages/laravel/resources/dist/otolith-simd.wasm
+          test -s ../packages/laravel/resources/dist/otolith-relaxed.wasm
+        working-directory: web
+
+  laravel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: "8.3"
+          extensions: dom, mbstring, xml, xmlwriter, fileinfo, pdo_sqlite
+          coverage: none
+      - run: composer update --prefer-dist --no-interaction --no-progress
+        working-directory: packages/laravel
+      - run: vendor/bin/phpunit
+        working-directory: packages/laravel
 
   accuracy:
     runs-on: ubuntu-latest
