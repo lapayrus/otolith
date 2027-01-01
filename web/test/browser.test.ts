@@ -3898,6 +3898,297 @@ test("transcribeFile near the idle timeout clears the timer during metadata prob
   }
 });
 
+test("a crash during startup rejects the old start even when onError retries prepare", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        static instance: FakeWorker | null = null;
+        static created = 0;
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        constructor() {
+          FakeWorker.created++;
+          FakeWorker.instance = this;
+        }
+        postMessage(message: { type: string; id?: number; language?: string }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            const reply = () =>
+              send({
+                type: "ready",
+                id: message.id,
+                language: message.language,
+                build: "simd",
+                threads: 1,
+                memoryBytes: 1024,
+              });
+            if (FakeWorker.created === 1) setTimeout(reply, 400);
+            else reply();
+          }
+        }
+        terminate() {}
+        crash(message: string) {
+          this.onerror?.({ preventDefault() {}, message });
+        }
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      let retry: Promise<string> | null = null;
+      const holder: { client: OtolithClient | null } = { client: null };
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+        onError: (error) => {
+          errors.push(error.message);
+          if (retry === null && holder.client) {
+            retry = holder.client.prepare("en").then(
+              (stats) => stats.language,
+              (err) => (err instanceof Error ? err.message : String(err)),
+            );
+          }
+        },
+      });
+      holder.client = client;
+      try {
+        const startMessage = client.startMicrophone("en").then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        FakeWorker.instance?.crash("worker crashed");
+        const message = await startMessage;
+        const retryResult = await retry;
+        const statesBeforeClose = states.slice();
+        return { message, retryResult, errors, statesBeforeClose };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.equal(result.message, "worker crashed");
+    assert.equal(result.retryResult, "en");
+    assert.deepEqual(result.errors, ["worker crashed"]);
+    assert.equal(result.statesBeforeClose.includes("listening"), false, result.statesBeforeClose.join(","));
+    assert.equal(result.statesBeforeClose[result.statesBeforeClose.length - 1], "ready");
+  } finally {
+    await context.close();
+  }
+});
+
+test("a microphone restarted from the reset callback delivers audio", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        static pushes = 0;
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: {
+          type: string;
+          id?: number;
+          language?: string;
+          sessionId?: number;
+        }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "session-start") {
+            send({ type: "session-started", id: message.id });
+          } else if (message.type === "session-push") {
+            FakeWorker.pushes++;
+            if (FakeWorker.pushes === 1) {
+              send({
+                type: "events",
+                sessionId: message.sessionId,
+                events: [{ type: "commit", words: [{ text: "Hello", start: 0, end: 1 }] }],
+              });
+            }
+          } else if (message.type === "session-stop") {
+            send({
+              type: "finished",
+              id: message.id,
+              sessionId: message.sessionId,
+              events: [],
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const errors: string[] = [];
+      let triggered = false;
+      let retry: Promise<string> | null = null;
+      const holder: { client: OtolithClient | null } = { client: null };
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onError: (error) => errors.push(error.message),
+        onTranscript: () => {
+          if (!triggered && holder.client) {
+            triggered = true;
+            const active = holder.client;
+            void active.close();
+            retry = active.startMicrophone("en").then(
+              () => "ok",
+              (error) => (error instanceof Error ? error.message : String(error)),
+            );
+          }
+        },
+      });
+      holder.client = client;
+      try {
+        const firstMessage = await client.startMicrophone("en").then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        const retryMessage = await retry;
+        for (let i = 0; i < 200 && !client.transcript.text.includes("Hello"); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const text = client.transcript.text;
+        await client.stopMicrophone();
+        return { firstMessage, retryMessage, text, pushes: FakeWorker.pushes, errors };
+      } finally {
+        await client.stopMicrophone();
+        await client.close();
+      }
+    });
+    assert.equal(result.firstMessage, "client closed");
+    assert.equal(result.retryMessage, "ok");
+    assert.equal(result.text, "Hello");
+    assert.ok(result.pushes > 0);
+    assert.deepEqual(result.errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("a fire-and-forget close does not close or silence an immediate new microphone", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        static pushes = 0;
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: {
+          type: string;
+          id?: number;
+          language?: string;
+          sessionId?: number;
+        }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "session-start") {
+            send({ type: "session-started", id: message.id });
+          } else if (message.type === "session-push") {
+            FakeWorker.pushes++;
+            if (FakeWorker.pushes === 1) {
+              send({
+                type: "events",
+                sessionId: message.sessionId,
+                events: [{ type: "commit", words: [{ text: "Hello", start: 0, end: 1 }] }],
+              });
+            }
+          } else if (message.type === "session-stop") {
+            send({
+              type: "finished",
+              id: message.id,
+              sessionId: message.sessionId,
+              events: [],
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const OriginalAudioContext = globalThis.AudioContext;
+      let closes = 0;
+      globalThis.AudioContext = class extends OriginalAudioContext {
+        close() {
+          closes++;
+          const result = super.close();
+          return new Promise((resolve) => setTimeout(() => result.then(resolve, resolve), 100));
+        }
+      };
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
+      });
+      try {
+        await client.startMicrophone("en");
+        const closing = client.close();
+        const retry = client.startMicrophone("en").then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        const retryMessage = await retry;
+        const stateAfterRetry = states[states.length - 1];
+        await closing;
+        const stateAfterClosing = states[states.length - 1];
+        for (let i = 0; i < 200 && !client.transcript.text.includes("Hello"); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const text = client.transcript.text;
+        return { retryMessage, stateAfterRetry, stateAfterClosing, text, pushes: FakeWorker.pushes, closes, errors };
+      } finally {
+        await client.stopMicrophone();
+        await client.close();
+      }
+    });
+    assert.equal(result.retryMessage, "ok");
+    assert.equal(result.stateAfterRetry, "listening");
+    assert.equal(result.stateAfterClosing, "listening");
+    assert.equal(result.text, "Hello");
+    assert.ok(result.pushes > 0);
+    assert.deepEqual(result.errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
 test("stop followed immediately by start keeps the new microphone live", async (t: TestContext) => {
   const { context } = await newContext({ trackMicrophones: true });
   try {
