@@ -4462,6 +4462,155 @@ test("one failed shared init reports once when onError retries", async (t: TestC
   }
 });
 
+test("a pending getStats finishing during stopMicrophone does not trigger the idle timeout", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: { type: string; id?: number; language?: string; sessionId?: number }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "session-start") {
+            send({ type: "session-started", id: message.id });
+          } else if (message.type === "session-stop") {
+            setTimeout(() => {
+              send({
+                type: "finished",
+                id: message.id,
+                sessionId: message.sessionId,
+                events: [],
+              });
+            }, 200);
+          } else if (message.type === "stats") {
+            setTimeout(() => {
+              send({
+                type: "stats",
+                id: message.id,
+                language: "en",
+                build: "simd",
+                threads: 1,
+                memoryBytes: 1024,
+              });
+            }, 80);
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 50,
+        onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
+      });
+      try {
+        await client.startMicrophone("en");
+        const stats = client.getStats().then(
+          (value) => value.language,
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        const stop = client.stopMicrophone();
+        const statsResult = await stats;
+        await stop;
+        const stateAfterStop = states[states.length - 1];
+        const errorsAfterStop = errors.slice();
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        return {
+          statsResult,
+          stateAfterStop,
+          errors: errorsAfterStop,
+          finalState: states[states.length - 1],
+          allStates: states,
+        };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.equal(result.statsResult, "en");
+    assert.match(result.stateAfterStop ?? "", /^(ready|idle)$/);
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.allStates.includes("error"), false, result.allStates.join(","));
+  } finally {
+    await context.close();
+  }
+});
+
+test("paragraph markers format text but stay out of transcript words", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: { type: string; id?: number; language?: string }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "transcribe-file") {
+            send({
+              type: "file-done",
+              id: message.id,
+              words: [
+                { text: "First", start: 0, end: 1 },
+                { text: "\n", start: 1, end: 1, join: true },
+                { text: "Second", start: 1, end: 2 },
+              ],
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const client = new OtolithClient({ idleTimeoutMs: 0 });
+      try {
+        const blob = await (await fetch("/fixture.wav")).blob();
+        const transcript = await client.transcribeFile(blob, "en");
+        return { text: transcript.text, words: transcript.words.map((word) => word.text) };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.equal(result.text, "First\nSecond");
+    assert.deepEqual(result.words, ["First", "Second"]);
+  } finally {
+    await context.close();
+  }
+});
+
 test("stop followed immediately by start keeps the new microphone live", async (t: TestContext) => {
   const { context } = await newContext({ trackMicrophones: true });
   try {

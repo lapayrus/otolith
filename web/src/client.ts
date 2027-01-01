@@ -337,9 +337,13 @@ export class OtolithClient {
     if (!this.micActive && !this.mic) return Promise.resolve(this.transcript);
     const promise = this.doStopMicrophone();
     const tracked = promise.finally(() => {
-      if (this.micStopPromise === tracked) this.micStopPromise = null;
+      if (this.micStopPromise === tracked) {
+        this.micStopPromise = null;
+        this.scheduleIdle();
+      }
     });
     this.micStopPromise = tracked;
+    this.clearIdleTimer();
     return tracked;
   }
 
@@ -747,9 +751,12 @@ export class OtolithClient {
 
   private makeTranscript(): Transcript {
     const words = [...this.finalWords, ...this.openWords, ...this.tailWords];
+    const realWords = words.filter(
+      (word) => word.text && word.text !== "\n" && word.text !== "\n\n",
+    );
     return {
       text: formatWords(words),
-      words: words.slice(),
+      words: realWords.slice(),
       partial: this.openWords.length > 0 || this.tailWords.length > 0,
       language: this.transcriptLanguage,
     };
@@ -855,7 +862,7 @@ export class OtolithClient {
 
   private scheduleIdle(): void {
     this.clearIdleTimer();
-    if (this.inFlight > 0 || this.micActive) return;
+    if (this.inFlight > 0 || this.micActive || this.micStopPromise) return;
     if (!this.worker || !this.workerReady) return;
     if (this.idleTimeoutMs <= 0) return;
     this.idleTimer = setTimeout(() => {
