@@ -304,7 +304,7 @@ export class OtolithClient {
       this.reportFailure(err);
       throw err;
     } finally {
-      this.releaseMicStartSlot(slot);
+      if (generation === this.micGeneration) this.releaseMicStartSlot(slot);
     }
   }
 
@@ -430,8 +430,9 @@ export class OtolithClient {
           this.transcribingFile = false;
           fileFinished = true;
         }
+        const transcript = this.transcript;
         this.emitState("ready");
-        return this.transcript;
+        return transcript;
       } catch (error) {
         const err = asError(error);
         if (closeToken === this.closeCount && epoch === this.operationEpoch) {
