@@ -26,6 +26,7 @@ let server: http.Server;
 let baseUrl = "";
 let browser: Browser;
 let failingHelperSource = "";
+let longWav: Buffer;
 
 function requireModel(name: string): string {
   const file = path.join(modelDir, name);
@@ -124,7 +125,41 @@ async function useFailingHelper(context: BrowserContext): Promise<void> {
   });
 }
 
+function wavPcm(buffer: Buffer): Buffer {
+  let offset = 12;
+  while (offset + 8 <= buffer.length) {
+    const id = buffer.toString("ascii", offset, offset + 4);
+    const size = buffer.readUInt32LE(offset + 4);
+    if (id === "data") return buffer.subarray(offset + 8, offset + 8 + Math.min(size, buffer.length - offset - 8));
+    offset += 8 + size + (size % 2);
+  }
+  throw new Error("WAV data chunk not found");
+}
+
+function concatenateWav(files: string[]): Buffer {
+  const parts = files.map((file) => wavPcm(fs.readFileSync(file)));
+  const pcm = Buffer.concat(parts);
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write("WAVEfmt ", 8, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(16000, 24);
+  header.writeUInt32LE(32000, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36, "ascii");
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
 before(async () => {
+  longWav = concatenateWav([
+    path.join(root, "fixtures/fleurs/en/15158676295442294624.wav"),
+    path.join(root, "fixtures/fleurs/en/16131823300806444840.wav"),
+  ]);
   failingHelperSource = fs
     .readFileSync(path.join(dist, "wasm-helper.js"), "utf8")
     .replace("runTask(task, ctx, i);", 'throw new Error("helper boom");');
@@ -139,6 +174,11 @@ before(async () => {
     if (url.pathname === "/fixture.wav") {
       response.writeHead(200, { "content-type": "audio/wav" });
       fs.createReadStream(fixture).pipe(response);
+      return;
+    }
+    if (url.pathname === "/long.wav") {
+      response.writeHead(200, { "content-type": "audio/wav" });
+      response.end(longWav);
       return;
     }
     if (url.pathname === "/wasm-helper-fail.js") {
@@ -2990,6 +3030,83 @@ test("file-words messages append incremental pieces into the transcript", async 
     assert.equal(result.text, "First Second");
     assert.ok(result.updates.includes("First"), JSON.stringify(result.updates));
     assert.ok(result.updates.includes("First Second"), JSON.stringify(result.updates));
+  } finally {
+    await context.close();
+  }
+});
+
+test("files with unknown duration are rejected before decoding", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeAudio {
+        onloadedmetadata: (() => void) | null = null;
+        ondurationchange: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        preload = "";
+        duration = Infinity;
+        set src(_value: string) {
+          queueMicrotask(() => this.onloadedmetadata?.());
+        }
+        removeAttribute() {}
+      }
+      globalThis.Audio = FakeAudio as unknown as typeof Audio;
+      let decodeCalls = 0;
+      const originalDecode = OfflineAudioContext.prototype.decodeAudioData;
+      OfflineAudioContext.prototype.decodeAudioData = function (...args) {
+        decodeCalls++;
+        return originalDecode.apply(this, args);
+      };
+      const { decodeAudioFile } = await import("/index.js");
+      const blob = new Blob([new Uint8Array(100)], { type: "audio/wav" });
+      const message = await decodeAudioFile(blob).then(
+        () => "ok",
+        (error) => (error instanceof Error ? error.message : String(error)),
+      );
+      return { message, decodeCalls };
+    });
+    assert.match(result.message, /determine audio duration/);
+    assert.equal(result.decodeCalls, 0);
+  } finally {
+    await context.close();
+  }
+});
+
+test("real worker sends incremental multi-piece file words without duplicates", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const updates: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onTranscript: (transcript) => updates.push(transcript.text),
+      });
+      try {
+        const blob = await (await fetch("/long.wav")).blob();
+        const transcript = await client.transcribeFile(blob, "en");
+        return { text: transcript.text, updates };
+      } finally {
+        await client.close();
+      }
+    });
+    const text = result.text;
+    assert.match(text, /local beer/i);
+    assert.match(text, /insects/i);
+    const localBeer = text.match(/local beer/gi)?.length ?? 0;
+    const insects = text.match(/insects/gi)?.length ?? 0;
+    assert.equal(localBeer, 2, text);
+    assert.equal(insects, 1, text);
+    assert.ok(
+      result.updates.some((update) => update.length > 0 && update.length < text.length),
+      JSON.stringify(result.updates),
+    );
   } finally {
     await context.close();
   }

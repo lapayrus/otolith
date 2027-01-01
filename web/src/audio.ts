@@ -25,15 +25,21 @@ function probeDuration(file: Blob): Promise<number | null> {
       done = true;
       clearTimeout(timer);
       audio.onloadedmetadata = null;
+      audio.ondurationchange = null;
       audio.onerror = null;
       audio.removeAttribute("src");
       URL.revokeObjectURL(url);
       resolve(value);
     };
+    const readDuration = () => {
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        finish(audio.duration);
+      }
+    };
     const timer = setTimeout(() => finish(null), 2000);
     audio.preload = "metadata";
-    audio.onloadedmetadata = () =>
-      finish(Number.isFinite(audio.duration) ? audio.duration : null);
+    audio.onloadedmetadata = readDuration;
+    audio.ondurationchange = readDuration;
     audio.onerror = () => finish(null);
     audio.src = url;
   });
@@ -49,7 +55,10 @@ export async function checkAudioFileLimits(
     throw new Error(`audio file is ${file.size} bytes, larger than the ${maxBytes} byte limit`);
   }
   const probed = await probeDuration(file);
-  if (probed !== null && probed > maxSeconds) {
+  if (probed === null) {
+    throw new Error("could not determine audio duration before decoding");
+  }
+  if (probed > maxSeconds) {
     throw new Error(
       `audio is ${probed.toFixed(1)} seconds, longer than the ${maxSeconds} second limit`,
     );
