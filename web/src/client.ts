@@ -260,9 +260,11 @@ export class OtolithClient {
       if (!ownedMic) return;
       const mic = ownedMic;
       ownedMic = null;
+      if (this.mic === mic) {
+        this.mic = null;
+        if (this.micContext === mic.context) this.micContext = null;
+      }
       await mic.stop().catch(() => {});
-      if (this.micContext === mic.context) this.micContext = null;
-      if (this.mic === mic) this.mic = null;
     };
     try {
       await this.loadWorker(language, closeToken);
@@ -312,7 +314,7 @@ export class OtolithClient {
       if (ownedMic) await stopOwned();
       else await closeContext();
       if (generation !== this.micGeneration) {
-        if (this.micStartSlot !== slot) this.releaseMicStartSlot(slot, false);
+        if (this.micStartSlot !== slot) this.releaseMicStartSlot(slot);
         if (closeToken !== this.closeCount) throw new Error("client closed");
         if (startEpoch !== this.operationEpoch) {
           throw this.operationError ?? new Error("worker failed");
@@ -353,13 +355,16 @@ export class OtolithClient {
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
     try {
+      let pendingClose: Promise<void> | null = null;
+      if (pendingContext && (!mic || pendingContext !== mic.context)) {
+        if (this.micContext === pendingContext) this.micContext = null;
+        pendingClose = pendingContext.close().catch(() => {});
+      }
       if (mic) {
         await mic.stop().catch(() => {});
         if (this.micContext === mic.context) this.micContext = null;
-      } else if (pendingContext) {
-        if (this.micContext === pendingContext) this.micContext = null;
-        await pendingContext.close().catch(() => {});
       }
+      if (pendingClose) await pendingClose;
       if (generation !== this.micGeneration) return this.transcript;
       if (this.worker && this.workerReady) {
         const id = this.nextId++;
@@ -863,7 +868,6 @@ export class OtolithClient {
 
   private emitState(state: ClientState): void {
     this.state = state;
-    if (state !== "error") this.lastReportedError = null;
     this.options.onState?.(state);
   }
 
