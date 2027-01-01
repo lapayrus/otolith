@@ -1,0 +1,32 @@
+{
+  "name": "otolith",
+  "version": "0.0.0",
+  "description": "Private speech-to-text in the browser",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "generate": "node scripts/generate-models.mjs",
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build:threads": "node scripts/build-wasm.mjs --threads",
+    "build": "npm run build:wasm && node scripts/build.mjs",
+    "typecheck": "npm run check:models && tsc --noEmit",
+    "test": "npm run check:models && npm run build && node --test --test-timeout=120000 test/*.test.ts",
+    "check:models": "node scripts/generate-models.mjs --check"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.1",
+    "typescript": "^7.1.2"
+  }
+}

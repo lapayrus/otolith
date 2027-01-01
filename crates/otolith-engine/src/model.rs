@@ -25,6 +25,10 @@ use crate::pool::{copy, give, zeros};
 
 enum Source<'a> {
     Bytes(&'a [u8]),
+    Reader {
+        len: u64,
+        read: &'a dyn Fn(u64, &mut [u8]) -> bool,
+    },
     #[cfg(feature = "std")]
     File(std::fs::File),
 }
@@ -36,6 +40,17 @@ impl<'a> Source<'a> {
                 let s = off as usize;
                 let e = s.checked_add(len).ok_or(TRUNCATED)?;
                 Ok(Cow::Borrowed(b.get(s..e).ok_or(TRUNCATED)?))
+            }
+            Source::Reader { len: total, read } => {
+                let end = off.checked_add(len as u64).ok_or(TRUNCATED)?;
+                if end > *total {
+                    return Err(TRUNCATED);
+                }
+                let mut buf = vec![0u8; len];
+                if !read(off, &mut buf) {
+                    return Err(TRUNCATED);
+                }
+                Ok(Cow::Owned(buf))
             }
             #[cfg(feature = "std")]
             Source::File(f) => {
@@ -179,6 +194,11 @@ const SETTING: &str =
 
 enum Cursor<'a> {
     Bytes(&'a [u8], usize),
+    Reader {
+        pos: u64,
+        len: u64,
+        read: &'a dyn Fn(u64, &mut [u8]) -> bool,
+    },
     #[cfg(feature = "std")]
     File(std::io::BufReader<std::fs::File>, u64, u64),
 }
@@ -187,6 +207,7 @@ impl<'a> Cursor<'a> {
     fn pos(&self) -> u64 {
         match self {
             Cursor::Bytes(_, p) => *p as u64,
+            Cursor::Reader { pos, .. } => *pos,
             #[cfg(feature = "std")]
             Cursor::File(_, p, _) => *p,
         }
@@ -197,6 +218,17 @@ impl<'a> Cursor<'a> {
                 let end = p.checked_add(dst.len()).ok_or(TRUNCATED)?;
                 dst.copy_from_slice(b.get(*p..end).ok_or(TRUNCATED)?);
                 *p = end;
+                Ok(())
+            }
+            Cursor::Reader { pos, len, read } => {
+                let end = pos.checked_add(dst.len() as u64).ok_or(TRUNCATED)?;
+                if end > *len {
+                    return Err(TRUNCATED);
+                }
+                if !dst.is_empty() && !read(*pos, dst) {
+                    return Err(TRUNCATED);
+                }
+                *pos = end;
                 Ok(())
             }
             #[cfg(feature = "std")]
@@ -221,6 +253,13 @@ impl<'a> Cursor<'a> {
                     return Err(TRUNCATED);
                 }
                 *p = end;
+            }
+            Cursor::Reader { pos, len, .. } => {
+                let end = pos.checked_add(n as u64).ok_or(TRUNCATED)?;
+                if end > *len {
+                    return Err(TRUNCATED);
+                }
+                *pos = end;
             }
             #[cfg(feature = "std")]
             Cursor::File(r, p, len) => {
@@ -270,6 +309,7 @@ impl<'a> Cursor<'a> {
     fn into_source(self) -> Source<'a> {
         match self {
             Cursor::Bytes(b, _) => Source::Bytes(b),
+            Cursor::Reader { len, read, .. } => Source::Reader { len, read },
             #[cfg(feature = "std")]
             Cursor::File(r, _, _) => Source::File(r.into_inner()),
         }
@@ -283,6 +323,12 @@ impl<'a> Tensors<'a> {
     #[cold]
     pub fn parse(b: &'a [u8]) -> R<Tensors<'a>> {
         Self::parse_cursor(Cursor::Bytes(b, 0))
+    }
+
+    /// Like [`Tensors::parse`], reading the file's bytes on demand through `read(offset, dst)`.
+    #[cold]
+    pub(crate) fn parse_with(len: u64, read: &'a dyn Fn(u64, &mut [u8]) -> bool) -> R<Tensors<'a>> {
+        Self::parse_cursor(Cursor::Reader { pos: 0, len, read })
     }
 
     #[cfg(feature = "std")]
@@ -1801,6 +1847,16 @@ impl Model {
     #[cold]
     pub fn from_bytes(b: &[u8]) -> Result<Model, &'static str> {
         Self::from_tensors(Tensors::parse(b)?)
+    }
+
+    /// Like [`Model::from_bytes`], reading the `.tzf` bytes on demand through
+    /// `read(offset, dst)` instead of holding the whole raw file in memory.
+    #[cold]
+    pub fn from_reader(
+        len: u64,
+        read: &dyn Fn(u64, &mut [u8]) -> bool,
+    ) -> Result<Model, &'static str> {
+        Self::from_tensors(Tensors::parse_with(len, read)?)
     }
 
     /// Load a `.tzf` model directly from disk, reading one tensor at a time (~1 MiB scratch buffer)
@@ -3426,6 +3482,29 @@ mod tests {
         assert!(vad_thresholds(&map(&[("vad_on", "1.5")])).is_err());
         assert!(vad_thresholds(&map(&[("vad_on", "nan")])).is_err());
         assert!(vad_thresholds(&map(&[("vad_off", "bad")])).is_err());
+    }
+
+    #[test]
+    fn model_from_reader_reports_the_same_errors_as_from_bytes() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        let bad = b"TZF7";
+        let reads = AtomicUsize::new(0);
+        let read = |off: u64, dst: &mut [u8]| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            let start = off as usize;
+            let Some(src) = bad.get(start..start + dst.len()) else {
+                return false;
+            };
+            dst.copy_from_slice(src);
+            true
+        };
+        let from_reader = Model::from_reader(bad.len() as u64, &read).err();
+        let from_bytes = Model::from_bytes(bad).err();
+        assert_eq!(from_reader, from_bytes);
+        assert!(reads.load(Ordering::Relaxed) > 0);
+
+        let none = |_: u64, _: &mut [u8]| false;
+        assert_eq!(Model::from_reader(4, &none).err(), Some(TRUNCATED));
     }
 
     #[test]
