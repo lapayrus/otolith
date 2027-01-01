@@ -8,6 +8,7 @@ import {
   assetForLanguage,
   assetUrl,
   catalog,
+  engineLanguage,
   normalizeLanguage,
 } from "../dist/index.js";
 
@@ -34,4 +35,16 @@ test("asset URLs are pinned to the catalog source and revision", () => {
     assetUrl(en),
     "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/en-ru-uk.tzf.gz",
   );
+});
+
+test("every catalog language resolves to an engine-accepted code and aliases map", () => {
+  assert.equal(engineLanguage("ckb"), "ku-Sorani");
+  assert.equal(engineLanguage("kmr"), "ku-Kurmanji");
+  assert.equal(engineLanguage("nn"), "no-Nynorsk");
+  assert.equal(engineLanguage("EN"), "EN");
+  for (const code of Object.keys(catalog.language_models)) {
+    assert.doesNotThrow(() => assetForLanguage(code), code);
+    assert.ok(engineLanguage(code).length > 0, code);
+  }
+  assert.throws(() => assetForLanguage("xx-unknown"), /not supported/);
 });

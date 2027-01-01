@@ -2795,6 +2795,131 @@ test("a too-long file rejects before a worker is created", async (t: TestContext
   }
 });
 
+test("language aliases are sent to the engine as their model language codes", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        static instance: FakeWorker | null = null;
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        startLanguage = "";
+        constructor() {
+          FakeWorker.instance = this;
+        }
+        postMessage(message: {
+          type: string;
+          id?: number;
+          language?: string;
+          sessionId?: number;
+        }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "session-start") {
+            this.startLanguage = message.language ?? "";
+            send({ type: "session-started", id: message.id });
+          } else if (message.type === "session-stop") {
+            send({
+              type: "finished",
+              id: message.id,
+              sessionId: message.sessionId,
+              events: [],
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const client = new OtolithClient({ idleTimeoutMs: 0 });
+      try {
+        await client.startMicrophone("ckb");
+        return {
+          startLanguage: FakeWorker.instance?.startLanguage,
+          transcriptLanguage: client.transcript.language,
+        };
+      } finally {
+        await client.stopMicrophone();
+        await client.close();
+      }
+    });
+    assert.deepEqual(result, { startLanguage: "ku-Sorani", transcriptLanguage: "ckb" });
+  } finally {
+    await context.close();
+  }
+});
+
+test("file validation probes metadata once per transcription", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: { type: string; id?: number; language?: string }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "transcribe-file") {
+            send({ type: "file-done", id: message.id, words: [] });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const OriginalAudio = globalThis.Audio;
+      let probes = 0;
+      globalThis.Audio = class extends OriginalAudio {
+        constructor(...args: ConstructorParameters<typeof Audio>) {
+          super(...args);
+          probes++;
+        }
+      };
+      const { OtolithClient } = await import("/index.js");
+      const client = new OtolithClient({ idleTimeoutMs: 0 });
+      try {
+        const blob = await (await fetch("/fixture.wav")).blob();
+        await client.transcribeFile(blob, "en");
+        return { probes };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.equal(result.probes, 1);
+  } finally {
+    await context.close();
+  }
+});
+
 test("stop followed immediately by start keeps the new microphone live", async (t: TestContext) => {
   const { context } = await newContext({ trackMicrophones: true });
   try {

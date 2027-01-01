@@ -4,6 +4,7 @@ export {
   assetForLanguage,
   assetUrl,
   DEFAULT_CACHE_NAME,
+  engineLanguage,
   gunzip,
   ModelCache,
   normalizeLanguage,

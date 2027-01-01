@@ -1,5 +1,5 @@
 import { OtolithClient } from "./client";
-import { normalizeLanguage } from "./model-cache";
+import { engineLanguage, normalizeLanguage } from "./model-cache";
 import { catalog } from "./models";
 import type {
   ClientOptions,
@@ -9,7 +9,16 @@ import type {
 } from "./types";
 
 function sortedLanguages(): string[] {
-  return Object.keys(catalog.language_models).sort((a, b) => a.localeCompare(b));
+  return Object.keys(catalog.language_models)
+    .filter((code) => {
+      try {
+        engineLanguage(code);
+        return true;
+      } catch {
+        return false;
+      }
+    })
+    .sort((a, b) => a.localeCompare(b));
 }
 
 const HTMLElementBase = (

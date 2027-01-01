@@ -1,10 +1,10 @@
 import {
   checkAudioFileLimits,
-  decodeAudioFile,
+  decodeAudioFileContents,
   DEFAULT_MAX_FILE_SECONDS,
   formatWords,
 } from "./audio";
-import { assetForLanguage } from "./model-cache";
+import { assetForLanguage, engineLanguage } from "./model-cache";
 import type { EngineEvent, WorkerRequest, WorkerResponse } from "./protocol";
 import type {
   ClientOptions,
@@ -181,6 +181,7 @@ export class OtolithClient {
     }
     const closeToken = this.closeCount;
     const stopToken = this.micStopCount;
+    const sessionLanguage = engineLanguage(language);
     // Create and resume the AudioContext inside the click gesture, before awaiting getUserMedia.
     const context = new AudioContext();
     if (context.state === "suspended") void context.resume().catch(() => {});
@@ -226,6 +227,7 @@ export class OtolithClient {
     await this.runStartMicrophone(
       generation,
       language,
+      sessionLanguage,
       context,
       closeToken,
       closeContext,
@@ -236,6 +238,7 @@ export class OtolithClient {
   private async runStartMicrophone(
     generation: number,
     language: string,
+    sessionLanguage: string,
     context: AudioContext,
     closeToken: number,
     closeContext: () => Promise<void>,
@@ -269,7 +272,7 @@ export class OtolithClient {
       this.worker!.postMessage({
         type: "session-start",
         id,
-        language,
+        language: sessionLanguage,
         beam: this.beam,
       } satisfies WorkerRequest);
       await started;
@@ -381,6 +384,7 @@ export class OtolithClient {
     if (this.transcribingFile) throw new Error("a file is already being transcribed");
     const closeToken = this.closeCount;
     const epoch = this.operationEpoch;
+    const sessionLanguage = engineLanguage(language);
     this.transcribingFile = true;
     try {
       await checkAudioFileLimits(file, this.maxFileSeconds, this.maxFileBytes);
@@ -397,7 +401,7 @@ export class OtolithClient {
         this.checkCancelled(closeToken, epoch);
         this.emitState("transcribing");
         this.checkCancelled(closeToken, epoch);
-        const samples = await decodeAudioFile(file, this.maxFileSeconds, this.maxFileBytes);
+        const samples = await decodeAudioFileContents(file, this.maxFileSeconds);
         this.checkCancelled(closeToken, epoch);
         if (!this.worker || !this.workerReady) throw new Error("worker is not ready");
         const id = this.nextId++;
@@ -406,7 +410,7 @@ export class OtolithClient {
           {
             type: "transcribe-file",
             id,
-            language,
+            language: sessionLanguage,
             beam: this.beam,
             samples,
           } satisfies WorkerRequest,

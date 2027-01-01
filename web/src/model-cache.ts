@@ -6,8 +6,21 @@ export function normalizeLanguage(language: string): string {
   return language.trim().replace(/_/g, "-").toLowerCase();
 }
 
-/** Find the recognizer asset for a language code in the pinned catalog. */
-export function assetForLanguage(language: string): ModelAsset {
+const LANGUAGE_ALIASES: Record<string, string> = {
+  ckb: "ku-Sorani",
+  kmr: "ku-Kurmanji",
+  nn: "no-Nynorsk",
+};
+
+function acceptedByCodes(codes: string[], language: string): boolean {
+  const wanted = normalizeLanguage(language);
+  return codes.some((code) => {
+    const normalized = normalizeLanguage(code);
+    return normalized === wanted || normalized.split("-")[0] === wanted;
+  });
+}
+
+function resolveLanguage(language: string): { asset: ModelAsset; engineLanguage: string } {
   const normalized = normalizeLanguage(language);
   let file: string | undefined;
   for (const [code, assetFile] of Object.entries(catalog.language_models)) {
@@ -19,7 +32,24 @@ export function assetForLanguage(language: string): ModelAsset {
   if (!file) {
     throw new Error(`language ${JSON.stringify(language)} is not supported by models.json`);
   }
-  return assetForFile(file);
+  const asset = assetForFile(file);
+  const engine = LANGUAGE_ALIASES[normalized] ?? language;
+  if (!acceptedByCodes(asset.languages ?? [], engine)) {
+    throw new Error(
+      `language ${JSON.stringify(language)} is not accepted by model ${asset.file}`,
+    );
+  }
+  return { asset, engineLanguage: engine };
+}
+
+/** Find the recognizer asset for a language code in the pinned catalog. */
+export function assetForLanguage(language: string): ModelAsset {
+  return resolveLanguage(language).asset;
+}
+
+/** The language code to pass to the engine for a catalog language code (aliases mapped). */
+export function engineLanguage(language: string): string {
+  return resolveLanguage(language).engineLanguage;
 }
 
 /** Find a pinned asset by its uncompressed file name (for example silero_vad.onnx). */
