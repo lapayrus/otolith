@@ -25,13 +25,13 @@ class LaravelIntegrationTest extends TestCase
 
         $mic = $this->one($xpath, '//otolith-mic');
         $this->assertSame('hi', $mic->getAttribute('language'));
-        $this->assertTrue($mic->hasAttribute('wire:ignore'));
+        $this->assertTrue($mic->hasAttribute('wire:ignore.children'));
         $this->assertFalse($mic->hasAttribute('wire:model'));
         $micValue = $this->one($xpath, '//otolith-mic//input[@type="hidden" and @data-otolith-value]');
         $this->assertSame('notes', $micValue->getAttribute('wire:model'));
 
         $file = $this->one($xpath, '//otolith-file');
-        $this->assertTrue($file->hasAttribute('wire:ignore'));
+        $this->assertTrue($file->hasAttribute('wire:ignore.children'));
         $this->assertFalse($file->hasAttribute('wire:model'));
         $fileValue = $this->one($xpath, '//otolith-file//input[@type="hidden" and @data-otolith-value]');
         $this->assertSame('fileNotes', $fileValue->getAttribute('wire:model'));
@@ -56,8 +56,8 @@ class LaravelIntegrationTest extends TestCase
         }
         $xpath = new \DOMXPath($document);
 
-        $this->assertTrue($this->one($xpath, '//otolith-mic')->hasAttribute('wire:ignore'));
-        $this->assertTrue($this->one($xpath, '//otolith-file')->hasAttribute('wire:ignore'));
+        $this->assertTrue($this->one($xpath, '//otolith-mic')->hasAttribute('wire:ignore.children'));
+        $this->assertTrue($this->one($xpath, '//otolith-file')->hasAttribute('wire:ignore.children'));
         $this->assertSame(
             'notes',
             $this->one($xpath, '//otolith-mic//input[@data-otolith-value]')->getAttribute('wire:model'),

@@ -12,7 +12,7 @@ class MicComponentTest extends TestCase
 
         $host = $this->one($xpath, '//otolith-mic');
         $this->assertSame('en', $host->getAttribute('language'));
-        $this->assertTrue($host->hasAttribute('wire:ignore'));
+        $this->assertTrue($host->hasAttribute('wire:ignore.children'));
         $this->assertFalse($host->hasAttribute('style'));
 
         $button = $this->one($xpath, '//otolith-mic//button[@data-mic]');
@@ -46,7 +46,7 @@ class MicComponentTest extends TestCase
         $this->assertSame('hi', $host->getAttribute('language'));
         $this->assertSame('field', $host->getAttribute('class'));
         $this->assertSame('mic-field', $host->getAttribute('id'));
-        $this->assertTrue($host->hasAttribute('wire:ignore'));
+        $this->assertTrue($host->hasAttribute('wire:ignore.children'));
         $this->assertFalse($host->hasAttribute('wire:model'));
         $this->assertFalse($host->hasAttribute('wire:model.live'));
 

@@ -12,7 +12,7 @@ class FileComponentTest extends TestCase
 
         $host = $this->one($xpath, '//otolith-file');
         $this->assertSame('en', $host->getAttribute('language'));
-        $this->assertTrue($host->hasAttribute('wire:ignore'));
+        $this->assertTrue($host->hasAttribute('wire:ignore.children'));
         $this->assertFalse($host->hasAttribute('style'));
 
         $label = $this->one($xpath, '//otolith-file//label');
@@ -47,7 +47,7 @@ class FileComponentTest extends TestCase
         $this->assertSame('hi', $host->getAttribute('language'));
         $this->assertSame('field', $host->getAttribute('class'));
         $this->assertSame('file-field', $host->getAttribute('id'));
-        $this->assertTrue($host->hasAttribute('wire:ignore'));
+        $this->assertTrue($host->hasAttribute('wire:ignore.children'));
         $this->assertFalse($host->hasAttribute('wire:model'));
 
         $value = $this->one($xpath, '//otolith-file//input[@type="hidden" and @data-otolith-value]');

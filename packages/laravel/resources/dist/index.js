@@ -1668,6 +1668,7 @@ var OtolithClientElement = class extends HTMLElementBase {
     this.micPending = false;
     this.initClient();
     this.transcriptEl.textContent = "";
+    if (this.valueEl) this.valueEl.value = "";
     this.transcriptEl.dataset.partial = "false";
     this.dataset.state = "idle";
     this.statusEl.textContent = "Ready.";

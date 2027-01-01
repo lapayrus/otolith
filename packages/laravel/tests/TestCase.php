@@ -51,11 +51,5 @@ abstract class TestCase extends Orchestra
 
         return $node;
     }
-
-    protected function noNode(DOMXPath $xpath, string $expression): void
-    {
-        $nodes = $xpath->query($expression);
-        $this->assertNotFalse($nodes);
-        $this->assertSame(0, $nodes->length, "expected no node for {$expression}");
-    }
 }
+

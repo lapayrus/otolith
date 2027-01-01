@@ -397,6 +397,45 @@ test("Blade file element transcribes, shows live text and updates its bound valu
   }
 });
 
+test("reconnecting a Blade microphone element clears the old hidden value", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    await page.waitForFunction(() => Boolean(customElements.get("otolith-mic")));
+    const result = await page.evaluate(() => {
+      document.body.innerHTML = `
+        <div id="first">
+          <otolith-mic language="en">
+            <button type="button" data-mic aria-pressed="false">Start microphone</button>
+            <p role="status" data-status>Ready.</p>
+            <section aria-label="Transcript">
+              <p data-transcript aria-live="polite" aria-atomic="true"></p>
+            </section>
+            <input type="hidden" data-otolith-value name="notes">
+          </otolith-mic>
+        </div>
+        <div id="second"></div>
+      `;
+      const element = document.querySelector("otolith-mic")!;
+      element.querySelector<HTMLInputElement>("[data-otolith-value]")!.value = "old transcript";
+      element.querySelector("[data-transcript]")!.textContent = "old transcript";
+      document.querySelector("#second")!.append(element);
+      return {
+        value: element.querySelector<HTMLInputElement>("[data-otolith-value]")!.value,
+        transcript: element.querySelector("[data-transcript]")!.textContent,
+        status: element.querySelector("[data-status]")!.textContent,
+      };
+    });
+    assert.equal(result.value, "");
+    assert.equal(result.transcript, "");
+    assert.equal(result.status, "Ready.");
+  } finally {
+    await context.close();
+  }
+});
+
 test("accessible unstyled file transcription caches models and closes idle workers", async (t: TestContext) => {
   t.diagnostic("loading demo page");
   const { context, requests } = await newContext();
