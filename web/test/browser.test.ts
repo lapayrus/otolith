@@ -4765,6 +4765,273 @@ test("a prepare racing a microphone start keeps the newer language in getStats",
   }
 });
 
+test("mic worklet flushes resampled samples on request", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const posted: unknown[] = [];
+      const port = {
+        onmessage: null as ((event: { data: unknown }) => void) | null,
+        postMessage(data: unknown) {
+          posted.push(data);
+        },
+      };
+      type Processor = {
+        port: typeof port;
+        process(inputs: Float32Array[][]): boolean;
+      };
+      let registered: (new () => Processor) | null = null;
+      const scope = globalThis as Record<string, unknown>;
+      scope.sampleRate = 48000;
+      scope.AudioWorkletProcessor = class {
+        port = port;
+      };
+      scope.registerProcessor = (_name: string, processor: unknown) => {
+        registered = processor as new () => Processor;
+      };
+      const source = await (await fetch("/mic-worklet.js")).text();
+      new Function(source)();
+      if (!registered) throw new Error("processor was not registered");
+      const processor = new registered();
+      const input = new Float32Array(128).fill(0.5);
+      let chunks = 0;
+      for (let i = 0; i < 200; i++) {
+        processor.process([[input]]);
+        if (posted.some((item) => item instanceof Float32Array)) {
+          chunks++;
+          break;
+        }
+      }
+      processor.process([[input]]);
+      const beforeFlush = posted.filter((item) => item instanceof Float32Array).length;
+      port.onmessage?.({ data: "flush" });
+      const last = posted[posted.length - 1];
+      const flushed = posted[posted.length - 2];
+      return {
+        chunks,
+        beforeFlush,
+        last,
+        flushedLength: flushed instanceof Float32Array ? flushed.length : -1,
+        flushedValues: flushed instanceof Float32Array ? Array.from(flushed) : [],
+      };
+    });
+    assert.equal(result.chunks, 1);
+    assert.equal(result.beforeFlush, 1);
+    assert.equal(result.last, "flushed");
+    assert.ok(result.flushedLength > 0 && result.flushedLength < 640, JSON.stringify(result));
+    assert.ok(
+      result.flushedValues.every((value) => Math.abs(value - 0.5) < 0.01),
+      JSON.stringify(result.flushedValues),
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("stopping a live microphone flushes buffered worklet audio before session-stop", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const OriginalAudioWorkletNode = globalThis.AudioWorkletNode;
+      class FlushableAudioWorkletNode extends OriginalAudioWorkletNode {
+        constructor(...args: ConstructorParameters<typeof AudioWorkletNode>) {
+          super(...args);
+          const fakePort = {
+            onmessage: null as ((event: { data: unknown }) => void) | null,
+            postMessage(data: unknown) {
+              if (data !== "flush") return;
+              const out = Float32Array.from([0.25, -0.25]);
+              queueMicrotask(() => {
+                fakePort.onmessage?.({ data: out });
+                fakePort.onmessage?.({ data: "flushed" });
+              });
+            },
+          };
+          Object.defineProperty(this, "port", { value: fakePort });
+        }
+      }
+      globalThis.AudioWorkletNode = FlushableAudioWorkletNode;
+      class FakeWorker {
+        static events: string[] = [];
+        static pushSizes: number[] = [];
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: {
+          type: string;
+          id?: number;
+          language?: string;
+          sessionId?: number;
+          samples?: Float32Array;
+        }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "session-start") {
+            send({ type: "session-started", id: message.id });
+          } else if (message.type === "session-push") {
+            FakeWorker.events.push("push");
+            FakeWorker.pushSizes.push(message.samples?.length ?? -1);
+          } else if (message.type === "session-stop") {
+            FakeWorker.events.push("stop");
+            send({
+              type: "finished",
+              id: message.id,
+              sessionId: message.sessionId,
+              events: [],
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onError: (error) => errors.push(error.message),
+      });
+      try {
+        await client.startMicrophone("en");
+        await client.stopMicrophone();
+        return {
+          events: FakeWorker.events.slice(),
+          pushSizes: FakeWorker.pushSizes.slice(),
+          errors,
+        };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.deepEqual(result.events, ["push", "stop"]);
+    assert.deepEqual(result.pushSizes, [2]);
+    assert.deepEqual(result.errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("a microphone started from prepare's preparing callback keeps its language in getStats", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        static currentLanguage = "";
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: {
+          type: string;
+          id?: number;
+          language?: string;
+          sessionId?: number;
+        }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            setTimeout(() => {
+              send({
+                type: "ready",
+                id: message.id,
+                language: message.language,
+                build: "simd",
+                threads: 1,
+                memoryBytes: 1024,
+              });
+            }, 30);
+          } else if (message.type === "session-start") {
+            FakeWorker.currentLanguage = message.language ?? "";
+            send({ type: "session-started", id: message.id });
+          } else if (message.type === "session-stop") {
+            send({
+              type: "finished",
+              id: message.id,
+              sessionId: message.sessionId,
+              events: [],
+            });
+          } else if (message.type === "stats") {
+            send({
+              type: "stats",
+              id: message.id,
+              language: FakeWorker.currentLanguage,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const errors: string[] = [];
+      let triggered = false;
+      let start: Promise<string> | null = null;
+      const holder: { client: OtolithClient | null } = { client: null };
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onError: (error) => errors.push(error.message),
+        onState: (state) => {
+          if (!triggered && state === "preparing" && holder.client) {
+            triggered = true;
+            start = holder.client.startMicrophone("ru").then(
+              () => "ok",
+              (error) => (error instanceof Error ? error.message : String(error)),
+            );
+          }
+        },
+      });
+      holder.client = client;
+      try {
+        const preparedLanguage = await client.prepare("en").then(
+          (stats) => stats.language,
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        const startResult = await start;
+        const stats = await client.getStats();
+        return {
+          preparedLanguage,
+          startResult,
+          statsLanguage: stats.language,
+          transcriptLanguage: client.transcript.language,
+          errors,
+        };
+      } finally {
+        await client.stopMicrophone().catch(() => {});
+        await client.close();
+      }
+    });
+    assert.equal(result.preparedLanguage, "en");
+    assert.equal(result.startResult, "ok");
+    assert.equal(result.statsLanguage, "ru");
+    assert.equal(result.transcriptLanguage, "ru");
+    assert.deepEqual(result.errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
 test("stop followed immediately by start keeps the new microphone live", async (t: TestContext) => {
   const { context } = await newContext({ trackMicrophones: true });
   try {

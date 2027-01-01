@@ -15,6 +15,19 @@ class OtolithMicProcessor extends AudioWorkletProcessor {
   private prevFiltered = 0;
   private output: number[] = [];
 
+  constructor() {
+    super();
+    this.port.onmessage = (event: MessageEvent) => {
+      if (event.data !== "flush") return;
+      if (this.output.length > 0) {
+        const out = Float32Array.from(this.output);
+        this.output = [];
+        this.port.postMessage(out, [out.buffer]);
+      }
+      this.port.postMessage("flushed");
+    };
+  }
+
   process(inputs: Float32Array[][]): boolean {
     const channels = inputs[0];
     if (!channels || !channels[0]) return true;

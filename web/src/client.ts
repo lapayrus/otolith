@@ -47,25 +47,49 @@ async function openMicrophone(
     await context.audioWorklet.addModule(workletUrl.href);
     const source = context.createMediaStreamSource(stream);
     const node = new AudioWorkletNode(context, "otolith-mic");
-    node.port.onmessage = (event: MessageEvent<Float32Array>) => onChunk(event.data);
+    let flushResolve: (() => void) | null = null;
+    node.port.onmessage = (event: MessageEvent<Float32Array | "flushed">) => {
+      if (event.data === "flushed") {
+        const resolve = flushResolve;
+        flushResolve = null;
+        resolve?.();
+        return;
+      }
+      onChunk(event.data);
+    };
     source.connect(node);
     node.connect(context.destination);
     if (context.state === "suspended") await context.resume();
-    let stopped = false;
+    let stopPromise: Promise<void> | null = null;
     return {
       context,
-      stop: async () => {
-        if (stopped) return;
-        stopped = true;
-        node.port.onmessage = null;
-        try {
-          source.disconnect();
-        } catch {}
-        try {
-          node.disconnect();
-        } catch {}
-        for (const track of stream.getTracks()) track.stop();
-        await context.close().catch(() => {});
+      stop: () => {
+        if (!stopPromise) {
+          stopPromise = (async () => {
+            try {
+              source.disconnect();
+            } catch {}
+            const flushed = new Promise<void>((resolve) => {
+              const timer = setTimeout(() => {
+                flushResolve = null;
+                resolve();
+              }, 500);
+              flushResolve = () => {
+                clearTimeout(timer);
+                resolve();
+              };
+            });
+            node.port.postMessage("flush");
+            await flushed;
+            node.port.onmessage = null;
+            try {
+              node.disconnect();
+            } catch {}
+            for (const track of stream.getTracks()) track.stop();
+            await context.close().catch(() => {});
+          })();
+        }
+        return stopPromise;
       },
     };
   } catch (error) {
@@ -105,6 +129,7 @@ export class OtolithClient {
   private micGeneration = 0;
   private micStopPromise: Promise<Transcript> | null = null;
   private micStopCount = 0;
+  private micDraining = false;
   private micStartSlot: MicStartSlot | null = null;
   private micSessionId: number | null = null;
   private pendingMicChunks: Float32Array[] = [];
@@ -163,9 +188,9 @@ export class OtolithClient {
     this.inFlight++;
     this.clearIdleTimer();
     try {
+      const languageEpoch = this.languageEpoch;
       this.emitState("preparing");
       if (closeToken !== this.closeCount) throw new Error("client closed");
-      const languageEpoch = this.languageEpoch;
       const stats = await this.loadWorker(language, closeToken);
       if (closeToken !== this.closeCount) throw new Error("client closed");
       if (languageEpoch === this.languageEpoch) this.lastLanguage = language;
@@ -371,7 +396,9 @@ export class OtolithClient {
         pendingClose = pendingContext.close().catch(() => {});
       }
       if (mic) {
+        this.micDraining = true;
         await mic.stop().catch(() => {});
+        this.micDraining = false;
         if (this.micContext === mic.context) this.micContext = null;
       }
       if (pendingClose) await pendingClose;
@@ -395,6 +422,7 @@ export class OtolithClient {
         }
       }
     } finally {
+      this.micDraining = false;
       if (startSlot) this.releaseMicStartSlot(startSlot);
       if (generation === this.micGeneration) {
         this.micActive = false;
@@ -774,7 +802,10 @@ export class OtolithClient {
   }
 
   private onMicChunk(samples: Float32Array): void {
-    if (!this.micActive) return;
+    if (!this.micActive) {
+      if (this.micDraining && this.workerReady) this.postChunk(samples);
+      return;
+    }
     if (!this.micReady || !this.worker || !this.workerReady) {
       this.pendingMicChunks.push(samples);
       this.pendingMicSamples += samples.length;
