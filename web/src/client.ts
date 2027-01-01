@@ -157,11 +157,7 @@ export class OtolithClient {
       return stats;
     } catch (error) {
       const err = asError(error);
-      if (closeToken === this.closeCount && this.lastReportedError !== err) {
-        this.lastReportedError = err;
-        this.emitState("error");
-        this.reportError(err);
-      }
+      if (closeToken === this.closeCount) this.reportFailure(err);
       throw err;
     } finally {
       this.finishOperation();
@@ -287,8 +283,7 @@ export class OtolithClient {
       if (ownedMic) await stopOwned();
       else await closeContext();
       const err = asError(error);
-      this.emitState("error");
-      this.reportError(err);
+      this.reportFailure(err);
       throw err;
     } finally {
       this.finishOperation();
@@ -408,16 +403,13 @@ export class OtolithClient {
         return this.transcript;
       } catch (error) {
         const err = asError(error);
-        if (closeToken === this.closeCount) {
-          this.emitState("error");
-          this.reportError(err);
-        }
+        if (closeToken === this.closeCount) this.reportFailure(err);
         throw err;
       } finally {
         this.finishOperation();
       }
     } finally {
-      this.transcribingFile = false;
+      if (closeToken === this.closeCount) this.transcribingFile = false;
     }
   }
 
@@ -451,6 +443,7 @@ export class OtolithClient {
     this.micActive = false;
     this.micReady = false;
     this.micSessionId = null;
+    this.transcribingFile = false;
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
     this.terminateWorker(new Error("client closed"));
@@ -623,6 +616,7 @@ export class OtolithClient {
     this.micActive = false;
     this.micReady = false;
     this.micSessionId = null;
+    this.transcribingFile = false;
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
     if (mic) void mic.stop().catch(() => {});
@@ -773,6 +767,13 @@ export class OtolithClient {
     this.state = state;
     if (state !== "error") this.lastReportedError = null;
     this.options.onState?.(state);
+  }
+
+  private reportFailure(error: Error): void {
+    if (this.lastReportedError === error) return;
+    this.lastReportedError = error;
+    this.emitState("error");
+    this.reportError(error);
   }
 
   private reportError(error: Error): void {

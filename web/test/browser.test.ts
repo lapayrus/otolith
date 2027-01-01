@@ -1644,6 +1644,8 @@ test("closing during file decoding rejects with client closed", async (t: TestCo
               threads: 1,
               memoryBytes: 1024,
             });
+          } else if (message.type === "transcribe-file") {
+            send({ type: "file-done", id: message.id, words: [] });
           }
         }
         terminate() {}
@@ -1680,15 +1682,26 @@ test("closing during file decoding rejects with client closed", async (t: TestCo
         }
         await new Promise((resolve) => setTimeout(resolve, 40));
         await client.close();
+        const statesAfterClose = states.slice();
+        const prepared = await client.prepare("en").then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        const nextFile = await client.transcribeFile(blob, "en").then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
         const message = await file;
-        return { message, states, errors, decodeStarted };
+        return { message, statesAfterClose, prepared, nextFile, errors, decodeStarted };
       } finally {
         await client.close();
       }
     });
     assert.equal(result.decodeStarted, true);
     assert.equal(result.message, "client closed");
-    assert.deepEqual(result.states, ["preparing", "transcribing", "idle"]);
+    assert.deepEqual(result.statesAfterClose, ["preparing", "transcribing", "idle"]);
+    assert.equal(result.prepared, "ok");
+    assert.equal(result.nextFile, "ok");
     assert.deepEqual(result.errors, []);
   } finally {
     await context.close();
@@ -1717,6 +1730,49 @@ test("two concurrent prepares of the same failing model report one error", async
         );
         await new Promise((resolve) => setTimeout(resolve, 40));
         const second = client.prepare("en").then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        const results = await Promise.all([first, second]);
+        const statesBeforeClose = states.slice();
+        return { results, statesBeforeClose, errors };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.deepEqual(result.results[0], result.results[1]);
+    assert.match(result.results[0] ?? "", /HTTP 500/);
+    assert.deepEqual(result.statesBeforeClose, ["preparing", "preparing", "error"]);
+    assert.equal(result.errors.length, 1, JSON.stringify(result.errors));
+    assert.equal(result.errors[0], result.results[0]);
+  } finally {
+    await context.close();
+  }
+});
+
+test("concurrent prepare and file transcription on a failing model report one error", async (t: TestContext) => {
+  const { context } = await newContext({ failFirstModelMs: 200 });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
+      });
+      try {
+        const blob = await (await fetch("/fixture.wav")).blob();
+        const first = client.prepare("en").then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        const second = client.transcribeFile(blob, "en").then(
           () => "ok",
           (error) => (error instanceof Error ? error.message : String(error)),
         );
