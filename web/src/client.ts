@@ -93,7 +93,6 @@ export class OtolithClient {
   private micActive = false;
   private micReady = false;
   private micGeneration = 0;
-  private micStartPromise: Promise<void> | null = null;
   private micStopPromise: Promise<Transcript> | null = null;
   private micStopCount = 0;
   private micStartSlot: { released: boolean } | null = null;
@@ -219,7 +218,7 @@ export class OtolithClient {
       this.releaseMicStartSlot(slot);
       throw error;
     }
-    const promise = this.runStartMicrophone(
+    await this.runStartMicrophone(
       generation,
       language,
       context,
@@ -227,12 +226,6 @@ export class OtolithClient {
       closeContext,
       slot,
     );
-    this.micStartPromise = promise;
-    try {
-      await promise;
-    } finally {
-      if (this.micStartPromise === promise) this.micStartPromise = null;
-    }
   }
 
   private async runStartMicrophone(
@@ -547,6 +540,7 @@ export class OtolithClient {
         if (this.worker === worker) {
           this.workerReady = true;
           this.workerStats = stats;
+          this.scheduleIdle();
         }
         return stats;
       })

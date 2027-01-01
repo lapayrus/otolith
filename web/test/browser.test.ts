@@ -2532,6 +2532,48 @@ test("a worker crash during microphone startup closes the pending AudioContext",
   }
 });
 
+test("a worker that becomes ready after a cancelled start still hits the idle timeout", async (t: TestContext) => {
+  const { context } = await newContext({ delayModelMs: 400 });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const OriginalWorker = globalThis.Worker;
+      let created = 0;
+      let terminated = 0;
+      globalThis.Worker = class extends OriginalWorker {
+        constructor(...args: ConstructorParameters<typeof Worker>) {
+          super(...args);
+          created++;
+        }
+        terminate() {
+          terminated++;
+          super.terminate();
+        }
+      };
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 150,
+        onState: (state) => states.push(state),
+      });
+      const start = client.startMicrophone("en");
+      start.catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await client.stopMicrophone();
+      for (let i = 0; i < 100 && terminated === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return { created, terminated, states };
+    });
+    assert.equal(result.created, 1);
+    assert.ok(result.terminated >= 1, JSON.stringify(result));
+  } finally {
+    await context.close();
+  }
+});
+
 test("stop followed immediately by start keeps the new microphone live", async (t: TestContext) => {
   const { context } = await newContext({ trackMicrophones: true });
   try {
