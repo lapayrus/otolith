@@ -257,14 +257,12 @@ export class OtolithClient {
     try {
       await this.loadWorker(language, closeToken);
       if (generation !== this.micGeneration) {
-        await closeContext();
-        return;
+        throw new Error("microphone start cancelled");
       }
       const mic = await openMicrophone(context, (samples) => this.onMicChunk(samples));
       ownedMic = mic;
       if (generation !== this.micGeneration) {
-        await stopOwned();
-        return;
+        throw new Error("microphone start cancelled");
       }
       this.mic = mic;
       const id = this.nextId++;
@@ -278,8 +276,7 @@ export class OtolithClient {
       } satisfies WorkerRequest);
       await started;
       if (generation !== this.micGeneration) {
-        await stopOwned();
-        return;
+        throw new Error("microphone start cancelled");
       }
       this.micReady = true;
       const buffered = this.pendingMicChunks;
@@ -291,6 +288,10 @@ export class OtolithClient {
       if (generation !== this.micGeneration) {
         if (ownedMic) await stopOwned();
         else await closeContext();
+        if (closeToken !== this.closeCount) throw new Error("client closed");
+        if (this.state === "error") {
+          throw this.operationError ?? new Error("worker failed");
+        }
         return;
       }
       this.micActive = false;
@@ -387,6 +388,7 @@ export class OtolithClient {
     const epoch = this.operationEpoch;
     const sessionLanguage = engineLanguage(language);
     this.transcribingFile = true;
+    let fileFinished = false;
     try {
       await checkAudioFileLimits(file, this.maxFileSeconds, this.maxFileBytes);
       this.checkCancelled(closeToken, epoch);
@@ -424,6 +426,10 @@ export class OtolithClient {
           if (this.worker && this.workerReady) this.terminateWorker(asError(error));
           throw error;
         }
+        if (closeToken === this.closeCount && epoch === this.operationEpoch) {
+          this.transcribingFile = false;
+          fileFinished = true;
+        }
         this.emitState("ready");
         return this.transcript;
       } catch (error) {
@@ -436,7 +442,11 @@ export class OtolithClient {
         this.finishOperation();
       }
     } finally {
-      if (closeToken === this.closeCount && epoch === this.operationEpoch) {
+      if (
+        !fileFinished &&
+        closeToken === this.closeCount &&
+        epoch === this.operationEpoch
+      ) {
         this.transcribingFile = false;
       }
     }

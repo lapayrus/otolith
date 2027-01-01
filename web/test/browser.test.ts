@@ -3163,6 +3163,160 @@ test("close called from onTranscript during reset does not emit preparing", asyn
   }
 });
 
+test("a cancelled startup rejects startMicrophone when closed or crashed", async (t: TestContext) => {
+  const { context } = await newContext({ delayModelMs: 400 });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const closedStates: string[] = [];
+      const closedErrors: string[] = [];
+      const closing = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => closedStates.push(state),
+        onError: (error) => closedErrors.push(error.message),
+      });
+      const closedStart = closing.startMicrophone("en").then(
+        () => "ok",
+        (error) => (error instanceof Error ? error.message : String(error)),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await closing.close();
+      const closedMessage = await closedStart;
+
+      class FakeWorker {
+        static instance: FakeWorker | null = null;
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        constructor() {
+          FakeWorker.instance = this;
+        }
+        postMessage(message: { type: string; id?: number; language?: string }) {
+          if (message.type === "init") {
+            setTimeout(() => {
+              if (this.onmessage) {
+                this.onmessage({
+                  data: {
+                    type: "ready",
+                    id: message.id,
+                    language: message.language,
+                    build: "simd",
+                    threads: 1,
+                    memoryBytes: 1024,
+                  },
+                });
+              }
+            }, 400);
+          }
+        }
+        terminate() {}
+        crash(message: string) {
+          this.onerror?.({ preventDefault() {}, message });
+        }
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const crashedStates: string[] = [];
+      const crashedErrors: string[] = [];
+      const crashing = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => crashedStates.push(state),
+        onError: (error) => crashedErrors.push(error.message),
+      });
+      const crashedStart = crashing.startMicrophone("en").then(
+        () => "ok",
+        (error) => (error instanceof Error ? error.message : String(error)),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      FakeWorker.instance?.crash("worker crashed");
+      const crashedMessage = await crashedStart;
+      const crashedStatesBeforeClose = crashedStates.slice();
+      await crashing.close();
+      return {
+        closedMessage,
+        closedStates,
+        closedErrors,
+        crashedMessage,
+        crashedStates: crashedStatesBeforeClose,
+        crashedErrors,
+      };
+    });
+    assert.equal(result.closedMessage, "client closed");
+    assert.deepEqual(result.closedStates, ["preparing", "idle"]);
+    assert.deepEqual(result.closedErrors, []);
+    assert.equal(result.crashedMessage, "worker crashed");
+    assert.equal(result.crashedStates.includes("listening"), false, result.crashedStates.join(","));
+    assert.equal(result.crashedStates[result.crashedStates.length - 1], "error");
+    assert.deepEqual(result.crashedErrors, ["worker crashed"]);
+  } finally {
+    await context.close();
+  }
+});
+
+test("prepare can start from the ready state callback of a finished file transcription", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: { type: string; id?: number; language?: string }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "transcribe-file") {
+            send({ type: "file-done", id: message.id, words: [] });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      let nextPrepare: Promise<string> | null = null;
+      const holder: { client: OtolithClient | null } = { client: null };
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => {
+          if (state === "ready" && nextPrepare === null && holder.client) {
+            nextPrepare = holder.client.prepare("en").then(
+              (stats) => stats.language,
+              (error) => (error instanceof Error ? error.message : String(error)),
+            );
+          }
+        },
+      });
+      holder.client = client;
+      try {
+        const blob = await (await fetch("/fixture.wav")).blob();
+        await client.transcribeFile(blob, "en");
+        const prepareResult = await nextPrepare;
+        return { prepareResult };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.equal(result.prepareResult, "en");
+  } finally {
+    await context.close();
+  }
+});
+
 test("stop followed immediately by start keeps the new microphone live", async (t: TestContext) => {
   const { context } = await newContext({ trackMicrophones: true });
   try {
