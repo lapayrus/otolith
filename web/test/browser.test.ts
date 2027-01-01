@@ -1865,11 +1865,19 @@ test("stop and close settle with a pending permission prompt and close the conte
       const beforeClose = performance.now();
       await client.close();
       const closeElapsed = performance.now() - beforeClose;
+      const finalState = states[states.length - 1];
+      const prepared = await client.prepare("en").then(
+        () => "ok",
+        (error) => (error instanceof Error ? error.message : String(error)),
+      );
+      const afterPrepareState = states[states.length - 1];
       return {
         stopElapsed,
         closeElapsed,
         afterStopState,
-        finalState: states[states.length - 1],
+        finalState,
+        prepared,
+        afterPrepareState,
         contexts,
         closed,
         errors,
@@ -1881,6 +1889,8 @@ test("stop and close settle with a pending permission prompt and close the conte
     assert.ok(result.closed >= 1);
     assert.match(result.afterStopState, /^(ready|idle)$/);
     assert.equal(result.finalState, "idle");
+    assert.equal(result.prepared, "ok");
+    assert.equal(result.afterPrepareState, "ready");
     assert.deepEqual(result.errors, []);
   } finally {
     await context.close();
@@ -2430,6 +2440,93 @@ test("overlapping starts after a stop close all AudioContexts", async (t: TestCo
     assert.match(result.start2Result, /already active/);
     assert.equal(result.contexts, 3);
     assert.equal(result.closed, 3);
+  } finally {
+    await context.close();
+  }
+});
+
+test("a worker crash during microphone startup closes the pending AudioContext", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        static instance: FakeWorker | null = null;
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        constructor() {
+          FakeWorker.instance = this;
+        }
+        postMessage(message: { type: string; id?: number; language?: string }) {
+          if (message.type === "init") {
+            const data = {
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            };
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          }
+        }
+        terminate() {}
+        crash(message: string) {
+          this.onerror?.({ preventDefault() {}, message });
+        }
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const OriginalAudioContext = globalThis.AudioContext;
+      let contexts = 0;
+      let closed = 0;
+      globalThis.AudioContext = class extends OriginalAudioContext {
+        constructor(...args: ConstructorParameters<typeof AudioContext>) {
+          super(...args);
+          contexts++;
+        }
+        close() {
+          closed++;
+          return super.close();
+        }
+      };
+      navigator.mediaDevices.getUserMedia = () => new Promise(() => {});
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
+      });
+      const start = client.startMicrophone("en");
+      start.catch(() => {});
+      for (let i = 0; i < 100 && states[states.length - 1] !== "preparing"; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const stats = client.getStats().then(
+        () => "ok",
+        (error) => (error instanceof Error ? error.message : String(error)),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      FakeWorker.instance?.crash("worker crashed");
+      const statsMessage = await stats;
+      const statesBeforeClose = states.slice();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await client.stopMicrophone();
+      await client.close();
+      return { statsMessage, statesBeforeClose, contexts, closed, errors };
+    });
+    assert.equal(result.statsMessage, "worker crashed");
+    assert.deepEqual(result.statesBeforeClose, ["preparing", "error"]);
+    assert.equal(result.contexts, 1);
+    assert.ok(result.closed >= 1);
+    assert.deepEqual(result.errors, ["worker crashed"]);
   } finally {
     await context.close();
   }

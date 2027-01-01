@@ -96,6 +96,7 @@ export class OtolithClient {
   private micStartPromise: Promise<void> | null = null;
   private micStopPromise: Promise<Transcript> | null = null;
   private micStopCount = 0;
+  private micStartSlot: { released: boolean } | null = null;
   private micSessionId: number | null = null;
   private pendingMicChunks: Float32Array[] = [];
   private pendingMicSamples = 0;
@@ -206,6 +207,8 @@ export class OtolithClient {
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
     this.resetTranscript(language);
+    const slot = { released: false };
+    this.micStartSlot = slot;
     this.inFlight++;
     this.clearIdleTimer();
     try {
@@ -213,7 +216,7 @@ export class OtolithClient {
       if (closeToken !== this.closeCount) throw new Error("client closed");
     } catch (error) {
       await closeContext();
-      this.finishOperation();
+      this.releaseMicStartSlot(slot);
       throw error;
     }
     const promise = this.runStartMicrophone(
@@ -222,6 +225,7 @@ export class OtolithClient {
       context,
       closeToken,
       closeContext,
+      slot,
     );
     this.micStartPromise = promise;
     try {
@@ -237,6 +241,7 @@ export class OtolithClient {
     context: AudioContext,
     closeToken: number,
     closeContext: () => Promise<void>,
+    slot: { released: boolean },
   ): Promise<void> {
     let ownedMic: OpenMic | null = null;
     const stopOwned = async () => {
@@ -296,7 +301,7 @@ export class OtolithClient {
       this.reportFailure(err);
       throw err;
     } finally {
-      this.finishOperation();
+      this.releaseMicStartSlot(slot);
     }
   }
 
@@ -316,7 +321,7 @@ export class OtolithClient {
   private async doStopMicrophone(): Promise<Transcript> {
     const generation = ++this.micGeneration;
     const sessionId = this.micSessionId;
-    const pendingStart = this.micStartPromise;
+    const startSlot = this.micStartSlot;
     const mic = this.mic;
     const pendingContext = this.micContext;
     this.mic = null;
@@ -352,6 +357,7 @@ export class OtolithClient {
         }
       }
     } finally {
+      if (startSlot) this.releaseMicStartSlot(startSlot);
       if (generation === this.micGeneration) {
         this.micActive = false;
         this.micReady = false;
@@ -362,11 +368,7 @@ export class OtolithClient {
           this.state !== "error" &&
           this.state !== "ready" &&
           this.state !== "idle" &&
-          (this.inFlight === 0 ||
-            (this.inFlight === 1 &&
-              pendingStart !== null &&
-              mic === null &&
-              this.state === "preparing"))
+          this.inFlight === 0
         ) {
           this.emitState(this.worker && this.workerReady ? "ready" : "idle");
         }
@@ -469,6 +471,8 @@ export class OtolithClient {
     this.closeCount++;
     this.clearIdleTimer();
     this.micGeneration++;
+    const startSlot = this.micStartSlot;
+    this.micStartSlot = null;
     const mic = this.mic;
     this.mic = null;
     this.micActive = false;
@@ -478,6 +482,7 @@ export class OtolithClient {
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
     this.terminateWorker(new Error("client closed"));
+    if (startSlot) this.releaseMicStartSlot(startSlot);
     if (mic) {
       await mic.stop().catch(() => {});
       if (this.micContext === mic.context) this.micContext = null;
@@ -644,6 +649,8 @@ export class OtolithClient {
     this.operationError = error;
     const mic = this.mic;
     const micContext = this.micContext;
+    const startSlot = this.micStartSlot;
+    this.micStartSlot = null;
     this.mic = null;
     this.micContext = null;
     this.micGeneration++;
@@ -653,15 +660,11 @@ export class OtolithClient {
     this.transcribingFile = false;
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
-    if (mic) {
-      if (micContext === mic.context) this.micContext = null;
-      void mic.stop().catch(() => {});
-      void micContext?.close().catch(() => {});
-    } else {
-      void this.closePendingContext();
-    }
+    if (mic) void mic.stop().catch(() => {});
+    if (micContext) void micContext.close().catch(() => {});
     this.terminateWorker(error);
     this.reportFailure(error);
+    if (startSlot) this.releaseMicStartSlot(startSlot);
   }
 
   private applyEvents(events: EngineEvent[]): void {
@@ -772,6 +775,13 @@ export class OtolithClient {
       pending.reject(error ?? new Error("worker closed"));
     }
     this.pending.clear();
+  }
+
+  private releaseMicStartSlot(slot: { released: boolean }): void {
+    if (slot.released) return;
+    slot.released = true;
+    if (this.micStartSlot === slot) this.micStartSlot = null;
+    this.finishOperation();
   }
 
   private finishOperation(): void {
