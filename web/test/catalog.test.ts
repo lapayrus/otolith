@@ -41,7 +41,8 @@ test("every catalog language resolves to an engine-accepted code and aliases map
   assert.equal(engineLanguage("ckb"), "ku-Sorani");
   assert.equal(engineLanguage("kmr"), "ku-Kurmanji");
   assert.equal(engineLanguage("nn"), "no-Nynorsk");
-  assert.equal(engineLanguage("EN"), "EN");
+  assert.equal(engineLanguage("EN"), "en");
+  assert.equal(engineLanguage("NO-BOKMÅL"), "no-bokmål");
   for (const code of Object.keys(catalog.language_models)) {
     assert.doesNotThrow(() => assetForLanguage(code), code);
     assert.ok(engineLanguage(code).length > 0, code);

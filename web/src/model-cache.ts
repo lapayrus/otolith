@@ -33,7 +33,7 @@ function resolveLanguage(language: string): { asset: ModelAsset; engineLanguage:
     throw new Error(`language ${JSON.stringify(language)} is not supported by models.json`);
   }
   const asset = assetForFile(file);
-  const engine = LANGUAGE_ALIASES[normalized] ?? language;
+  const engine = LANGUAGE_ALIASES[normalized] ?? normalized;
   if (!acceptedByCodes(asset.languages ?? [], engine)) {
     throw new Error(
       `language ${JSON.stringify(language)} is not accepted by model ${asset.file}`,

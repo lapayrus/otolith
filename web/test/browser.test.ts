@@ -2920,6 +2920,81 @@ test("file validation probes metadata once per transcription", async (t: TestCon
   }
 });
 
+test("file-words messages append incremental pieces into the transcript", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: { type: string; id?: number; language?: string }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "transcribe-file") {
+            send({
+              type: "file-words",
+              id: message.id,
+              words: [{ text: "First", start: 0, end: 1 }],
+              progress: 0.5,
+            });
+            setTimeout(() => {
+              send({
+                type: "file-words",
+                id: message.id,
+                words: [{ text: "Second", start: 1, end: 2 }],
+                progress: 1,
+              });
+              send({
+                type: "file-done",
+                id: message.id,
+                words: [
+                  { text: "First", start: 0, end: 1 },
+                  { text: "Second", start: 1, end: 2 },
+                ],
+              });
+            }, 20);
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const updates: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onTranscript: (transcript) => updates.push(transcript.text),
+      });
+      try {
+        const blob = await (await fetch("/fixture.wav")).blob();
+        const transcript = await client.transcribeFile(blob, "en");
+        return { text: transcript.text, updates };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.equal(result.text, "First Second");
+    assert.ok(result.updates.includes("First"), JSON.stringify(result.updates));
+    assert.ok(result.updates.includes("First Second"), JSON.stringify(result.updates));
+  } finally {
+    await context.close();
+  }
+});
+
 test("stop followed immediately by start keeps the new microphone live", async (t: TestContext) => {
   const { context } = await newContext({ trackMicrophones: true });
   try {

@@ -612,7 +612,7 @@ export class OtolithClient {
         this.settle(message.id, true);
         break;
       case "file-words":
-        this.finalWords = message.words.slice();
+        this.finalWords.push(...message.words);
         this.openWords = [];
         this.tailWords = [];
         this.emitTranscript();

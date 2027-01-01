@@ -493,7 +493,7 @@ function transcribeFile(id: number, language: string, beam: number, samples: Flo
       const position = wasm!.tinyasr_file_position(filePtr);
       const progress =
         totalSeconds > 0 ? Math.max(0, Math.min(1, position / totalSeconds)) : 1;
-      post({ type: "file-words", id, words: words.slice(), progress });
+      post({ type: "file-words", id, words: piece, progress });
     }
   };
 
