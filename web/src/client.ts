@@ -216,16 +216,18 @@ export class OtolithClient {
     this.micSessionId = null;
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
-    this.resetTranscript(language);
     const slot: MicStartSlot = { released: false, closeToken };
     this.micStartSlot = slot;
     this.inFlight++;
     this.clearIdleTimer();
     try {
+      this.resetTranscript(language);
       if (closeToken !== this.closeCount) throw new Error("client closed");
       this.emitState("preparing");
       if (closeToken !== this.closeCount) throw new Error("client closed");
     } catch (error) {
+      this.micActive = false;
+      this.micReady = false;
       await closeContext();
       this.releaseMicStartSlot(slot);
       throw error;
@@ -404,6 +406,9 @@ export class OtolithClient {
     const sessionLanguage = engineLanguage(language);
     this.transcribingFile = true;
     let fileFinished = false;
+    let operationStarted = false;
+    this.inFlight++;
+    this.clearIdleTimer();
     try {
       await checkAudioFileLimits(file, this.maxFileSeconds, this.maxFileBytes);
       this.checkCancelled(closeToken, epoch);
@@ -411,55 +416,55 @@ export class OtolithClient {
       this.checkCancelled(closeToken, epoch);
       this.resetTranscript(language);
       this.checkCancelled(closeToken, epoch);
-      this.inFlight++;
-      this.clearIdleTimer();
+      operationStarted = true;
+      this.emitState("preparing");
+      this.checkCancelled(closeToken, epoch);
+      await this.loadWorker(language, closeToken);
+      this.checkCancelled(closeToken, epoch);
+      this.emitState("transcribing");
+      this.checkCancelled(closeToken, epoch);
+      const samples = await decodeAudioFileContents(file, this.maxFileSeconds);
+      this.checkCancelled(closeToken, epoch);
+      if (!this.worker || !this.workerReady) throw new Error("worker is not ready");
+      const id = this.nextId++;
+      const done = this.expect<Word[]>(id);
+      this.worker.postMessage(
+        {
+          type: "transcribe-file",
+          id,
+          language: sessionLanguage,
+          beam: this.beam,
+          samples,
+        } satisfies WorkerRequest,
+        [samples.buffer],
+      );
       try {
-        this.emitState("preparing");
-        this.checkCancelled(closeToken, epoch);
-        await this.loadWorker(language, closeToken);
-        this.checkCancelled(closeToken, epoch);
-        this.emitState("transcribing");
-        this.checkCancelled(closeToken, epoch);
-        const samples = await decodeAudioFileContents(file, this.maxFileSeconds);
-        this.checkCancelled(closeToken, epoch);
-        if (!this.worker || !this.workerReady) throw new Error("worker is not ready");
-        const id = this.nextId++;
-        const done = this.expect<Word[]>(id);
-        this.worker.postMessage(
-          {
-            type: "transcribe-file",
-            id,
-            language: sessionLanguage,
-            beam: this.beam,
-            samples,
-          } satisfies WorkerRequest,
-          [samples.buffer],
-        );
-        try {
-          await done;
-        } catch (error) {
-          if (this.worker && this.workerReady) this.terminateWorker(asError(error));
-          throw error;
-        }
-        if (closeToken === this.closeCount && epoch === this.operationEpoch) {
-          this.transcribingFile = false;
-          fileFinished = true;
-        }
-        const transcript = this.transcript;
-        this.emitState("ready");
-        return transcript;
+        await done;
       } catch (error) {
-        const err = asError(error);
-        if (closeToken === this.closeCount && epoch === this.operationEpoch) {
-          this.transcribingFile = false;
-          fileFinished = true;
-          this.reportFailure(err);
-        }
-        throw err;
-      } finally {
-        this.finishOperation(closeToken);
+        if (this.worker && this.workerReady) this.terminateWorker(asError(error));
+        throw error;
       }
+      if (closeToken === this.closeCount && epoch === this.operationEpoch) {
+        this.transcribingFile = false;
+        fileFinished = true;
+      }
+      const transcript = this.transcript;
+      this.emitState("ready");
+      return transcript;
+    } catch (error) {
+      const err = asError(error);
+      if (
+        operationStarted &&
+        closeToken === this.closeCount &&
+        epoch === this.operationEpoch
+      ) {
+        this.transcribingFile = false;
+        fileFinished = true;
+        this.reportFailure(err);
+      }
+      throw err;
     } finally {
+      this.finishOperation(closeToken);
       if (
         !fileFinished &&
         closeToken === this.closeCount &&
