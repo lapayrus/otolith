@@ -1944,6 +1944,10 @@ test("a fatal worker error during file decoding cancels the old file and reports
       });
       try {
         await client.prepare("en");
+        const stats = client.getStats().then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
         const blob = await (await fetch("/fixture.wav")).blob();
         const oldFile = client.transcribeFile(blob, "en").then(
           () => "ok",
@@ -1961,14 +1965,16 @@ test("a fatal worker error during file decoding cancels the old file and reports
         );
         const oldMessage = await oldFile;
         const newMessage = await newFile;
+        const statsMessage = await stats;
         const statesBeforeClose = states.slice();
-        return { oldMessage, newMessage, statesBeforeClose, errors };
+        return { oldMessage, newMessage, statsMessage, statesBeforeClose, errors };
       } finally {
         await client.close();
       }
     });
     assert.equal(result.oldMessage, "worker crashed");
     assert.equal(result.newMessage, "ok");
+    assert.equal(result.statsMessage, "worker crashed");
     assert.equal(result.errors.length, 1, JSON.stringify(result.errors));
     assert.equal(result.errors[0], "worker crashed");
     assert.equal(
@@ -2043,6 +2049,387 @@ test("a worker crash while getStats is pending reports one error", async (t: Tes
     assert.equal(result.message, "worker crashed");
     assert.deepEqual(result.statesBeforeClose, ["preparing", "ready", "error"]);
     assert.deepEqual(result.errors, ["worker crashed"]);
+  } finally {
+    await context.close();
+  }
+});
+
+test("a worker crash while listening with pending getStats stops capture and reports once", async (t: TestContext) => {
+  const { context } = await newContext({ trackMicrophones: true });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        static instance: FakeWorker | null = null;
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        constructor() {
+          FakeWorker.instance = this;
+        }
+        postMessage(message: { type: string; id?: number; language?: string }) {
+          if (message.type === "init") {
+            const data = {
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            };
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          } else if (message.type === "session-start") {
+            const data = { type: "session-started", id: message.id };
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          }
+        }
+        terminate() {}
+        crash(message: string) {
+          this.onerror?.({ preventDefault() {}, message });
+        }
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const OriginalAudioContext = globalThis.AudioContext;
+      let closed = 0;
+      globalThis.AudioContext = class extends OriginalAudioContext {
+        close() {
+          closed++;
+          return super.close();
+        }
+      };
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
+      });
+      try {
+        await client.startMicrophone("en");
+        const stats = client.getStats().then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        FakeWorker.instance?.crash("worker crashed");
+        const statsMessage = await stats;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const tracks = globalThis.__micStreams.flatMap((stream) =>
+          stream.getTracks().map((track) => track.readyState),
+        );
+        const statesBeforeClose = states.slice();
+        return { statsMessage, tracks, closed, statesBeforeClose, errors };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.equal(result.statsMessage, "worker crashed");
+    assert.ok(result.tracks.length > 0 && result.tracks.every((state) => state === "ended"));
+    assert.ok(result.closed >= 1);
+    assert.equal(
+      result.statesBeforeClose.filter((state) => state === "error").length,
+      1,
+      result.statesBeforeClose.join(","),
+    );
+    assert.deepEqual(result.errors, ["worker crashed"]);
+  } finally {
+    await context.close();
+  }
+});
+
+test("a worker message error without id while getStats is pending reports once", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        static instance: FakeWorker | null = null;
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        constructor() {
+          FakeWorker.instance = this;
+        }
+        postMessage(message: { type: string; id?: number; language?: string }) {
+          if (message.type === "init") {
+            const data = {
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            };
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          }
+        }
+        terminate() {}
+        fatal(message: string) {
+          this.onmessage?.({ data: { type: "error", message } });
+        }
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
+      });
+      try {
+        await client.prepare("en");
+        const stats = client.getStats().then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        FakeWorker.instance?.fatal("worker crashed");
+        const statsMessage = await stats;
+        const statesBeforeClose = states.slice();
+        return { statsMessage, statesBeforeClose, errors };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.equal(result.statsMessage, "worker crashed");
+    assert.equal(
+      result.statesBeforeClose.filter((state) => state === "error").length,
+      1,
+      result.statesBeforeClose.join(","),
+    );
+    assert.deepEqual(result.errors, ["worker crashed"]);
+  } finally {
+    await context.close();
+  }
+});
+
+test("getStats pending during a model switch rejects without an error state", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: { type: string; id?: number; language?: string }) {
+          if (message.type === "init") {
+            const data = {
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            };
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const errors: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+        onError: (error) => errors.push(error.message),
+      });
+      try {
+        await client.prepare("en");
+        const stats = client.getStats().then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const prepared = await client.prepare("ar");
+        const statsMessage = await stats;
+        const statesBeforeClose = states.slice();
+        return { statsMessage, language: prepared.language, statesBeforeClose, errors };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.match(result.statsMessage, /worker closed/);
+    assert.equal(result.language, "ar");
+    assert.equal(result.statesBeforeClose.includes("error"), false, result.statesBeforeClose.join(","));
+    assert.deepEqual(result.errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("cancelling microphone startup during a concurrent prepare ends ready", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: { type: string; id?: number; language?: string }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            setTimeout(() => {
+              send({
+                type: "ready",
+                id: message.id,
+                language: message.language,
+                build: "simd",
+                threads: 1,
+                memoryBytes: 1024,
+              });
+            }, 300);
+          } else if (message.type === "stats") {
+            send({
+              type: "stats",
+              id: message.id,
+              language: "en",
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const states: string[] = [];
+      const client = new OtolithClient({
+        idleTimeoutMs: 0,
+        onState: (state) => states.push(state),
+      });
+      try {
+        const prepare = client.prepare("en");
+        const start = client.startMicrophone("en").catch(
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        await client.stopMicrophone();
+        await Promise.all([prepare, start]);
+        const stats = await client.getStats();
+        const statesBeforeClose = states.slice();
+        return { stats, statesBeforeClose };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.equal(result.stats.language, "en");
+    assert.equal(result.statesBeforeClose.includes("idle"), false, result.statesBeforeClose.join(","));
+    assert.equal(result.statesBeforeClose[result.statesBeforeClose.length - 1], "ready");
+  } finally {
+    await context.close();
+  }
+});
+
+test("overlapping starts after a stop close all AudioContexts", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      class FakeWorker {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: { type: string; id?: number; language?: string; sessionId?: number }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "session-start") {
+            send({ type: "session-started", id: message.id });
+          } else if (message.type === "session-stop") {
+            send({
+              type: "finished",
+              id: message.id,
+              sessionId: message.sessionId,
+              events: [],
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const OriginalAudioContext = globalThis.AudioContext;
+      let contexts = 0;
+      let closed = 0;
+      globalThis.AudioContext = class extends OriginalAudioContext {
+        constructor(...args: ConstructorParameters<typeof AudioContext>) {
+          super(...args);
+          contexts++;
+        }
+        close() {
+          closed++;
+          return super.close();
+        }
+      };
+      let gumCalls = 0;
+      const md = navigator.mediaDevices;
+      const originalGetUserMedia = md.getUserMedia.bind(md);
+      md.getUserMedia = (constraints) => {
+        gumCalls++;
+        if (gumCalls === 1) return originalGetUserMedia(constraints);
+        return new Promise(() => {});
+      };
+      const { OtolithClient } = await import("/index.js");
+      const client = new OtolithClient({ idleTimeoutMs: 0 });
+      try {
+        await client.startMicrophone("en");
+        const stop1 = client.stopMicrophone();
+        const start1 = client.startMicrophone("en");
+        start1.catch(() => {});
+        const start2 = client.startMicrophone("en").then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        await stop1;
+        const start2Result = await start2;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await client.stopMicrophone();
+        await client.close();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return { start2Result, contexts, closed, gumCalls };
+      } finally {
+        await client.close();
+      }
+    });
+    assert.match(result.start2Result, /already active/);
+    assert.equal(result.contexts, 3);
+    assert.equal(result.closed, 3);
   } finally {
     await context.close();
   }

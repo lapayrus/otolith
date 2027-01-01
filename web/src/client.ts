@@ -178,7 +178,6 @@ export class OtolithClient {
     const stopToken = this.micStopCount;
     // Create and resume the AudioContext inside the click gesture, before awaiting getUserMedia.
     const context = new AudioContext();
-    this.micContext = context;
     if (context.state === "suspended") void context.resume().catch(() => {});
     const closeContext = async () => {
       if (this.micContext === context) this.micContext = null;
@@ -200,6 +199,7 @@ export class OtolithClient {
       throw error;
     }
     const generation = ++this.micGeneration;
+    this.micContext = context;
     this.micActive = true;
     this.micReady = false;
     this.micSessionId = null;
@@ -363,7 +363,10 @@ export class OtolithClient {
           this.state !== "ready" &&
           this.state !== "idle" &&
           (this.inFlight === 0 ||
-            (pendingStart !== null && mic === null && this.state === "preparing"))
+            (this.inFlight === 1 &&
+              pendingStart !== null &&
+              mic === null &&
+              this.state === "preparing"))
         ) {
           this.emitState(this.worker && this.workerReady ? "ready" : "idle");
         }
@@ -435,6 +438,7 @@ export class OtolithClient {
   async getStats(): Promise<WorkerStats> {
     if (!this.worker || !this.workerReady) throw new Error("worker is not running");
     const closeToken = this.closeCount;
+    const epoch = this.operationEpoch;
     this.inFlight++;
     this.clearIdleTimer();
     try {
@@ -446,7 +450,9 @@ export class OtolithClient {
         stats = await response;
       } catch (error) {
         const err = asError(error);
-        if (closeToken === this.closeCount) this.reportFailure(err);
+        if (closeToken === this.closeCount && epoch !== this.operationEpoch) {
+          this.reportFailure(err);
+        }
         throw err;
       }
       if (this.lastLanguage && stats.language !== this.lastLanguage) {
@@ -515,21 +521,11 @@ export class OtolithClient {
     worker.onerror = (event: ErrorEvent) => {
       event.preventDefault();
       if (this.worker !== worker) return;
-      const error = new Error(event.message || "worker failed");
-      if (this.pending.size === 0) {
-        this.handleFatalError(error);
-      } else {
-        this.terminateWorker(error);
-      }
+      this.handleFatalError(new Error(event.message || "worker failed"));
     };
     worker.onmessageerror = () => {
       if (this.worker !== worker) return;
-      const error = new Error("worker message failed");
-      if (this.pending.size === 0) {
-        this.handleFatalError(error);
-      } else {
-        this.terminateWorker(error);
-      }
+      this.handleFatalError(new Error("worker message failed"));
     };
 
     const id = this.nextId++;
@@ -665,8 +661,7 @@ export class OtolithClient {
       void this.closePendingContext();
     }
     this.terminateWorker(error);
-    this.emitState("error");
-    this.reportError(error);
+    this.reportFailure(error);
   }
 
   private applyEvents(events: EngineEvent[]): void {
