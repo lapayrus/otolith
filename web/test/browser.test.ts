@@ -3112,6 +3112,57 @@ test("real worker sends incremental multi-piece file words without duplicates", 
   }
 });
 
+test("close called from onTranscript during reset does not emit preparing", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      const { OtolithClient } = await import("/index.js");
+      const blob = await (await fetch("/fixture.wav")).blob();
+      const results: unknown[] = [];
+      for (const mode of ["file", "start"]) {
+        const states: string[] = [];
+        const errors: string[] = [];
+        let closed = false;
+        const holder: { client: OtolithClient | null } = { client: null };
+        const client = new OtolithClient({
+          idleTimeoutMs: 0,
+          onState: (state) => states.push(state),
+          onError: (error) => errors.push(error.message),
+          onTranscript: () => {
+            if (!closed) {
+              closed = true;
+              void holder.client?.close();
+            }
+          },
+        });
+        holder.client = client;
+        const operation =
+          mode === "file" ? client.transcribeFile(blob, "en") : client.startMicrophone("en");
+        const message = await operation.then(
+          () => "ok",
+          (error) => (error instanceof Error ? error.message : String(error)),
+        );
+        results.push({ mode, message, states, errors });
+      }
+      return results;
+    });
+    for (const item of result as Array<Record<string, unknown>>) {
+      assert.equal(item.message, "client closed", JSON.stringify(item));
+      assert.equal(
+        (item.states as string[]).includes("preparing"),
+        false,
+        JSON.stringify(item),
+      );
+      assert.deepEqual(item.errors, []);
+    }
+  } finally {
+    await context.close();
+  }
+});
+
 test("stop followed immediately by start keeps the new microphone live", async (t: TestContext) => {
   const { context } = await newContext({ trackMicrophones: true });
   try {

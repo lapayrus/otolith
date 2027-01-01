@@ -217,6 +217,7 @@ export class OtolithClient {
     this.inFlight++;
     this.clearIdleTimer();
     try {
+      if (closeToken !== this.closeCount) throw new Error("client closed");
       this.emitState("preparing");
       if (closeToken !== this.closeCount) throw new Error("client closed");
     } catch (error) {
@@ -392,6 +393,7 @@ export class OtolithClient {
       if (this.micActive || this.mic || this.micStopPromise) await this.stopMicrophone();
       this.checkCancelled(closeToken, epoch);
       this.resetTranscript(language);
+      this.checkCancelled(closeToken, epoch);
       this.inFlight++;
       this.clearIdleTimer();
       try {

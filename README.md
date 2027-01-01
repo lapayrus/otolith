@@ -82,7 +82,7 @@ const { text } = await client.transcribeFile(file, "en");
 // or: await client.startMicrophone("en"); const transcript = await client.stopMicrophone();
 ```
 
-`<otolith-transcriber language="en"></otolith-transcriber>` provides accessible, unstyled language, file and microphone controls with live partial text. Microphone and file audio are resampled to mono 16 kHz; relaxed SIMD is used in the worker when the browser supports it, falling back to SIMD128. Files decode at 16 kHz directly and are limited to `maxFileSeconds` (default 3600, checked from media metadata before decoding when available) and `maxFileBytes` (default 100 MiB), checked before reading the file.
+`<otolith-transcriber language="en"></otolith-transcriber>` provides accessible, unstyled language, file and microphone controls with live partial text. Microphone and file audio are resampled to mono 16 kHz; relaxed SIMD is used in the worker when the browser supports it, falling back to SIMD128. Files decode at 16 kHz directly and are limited to `maxFileSeconds` (default 3600) and `maxFileBytes` (default 100 MiB), both checked before reading or decoding the file: a finite duration from media metadata is required, and files without it are rejected.
 
 Threads are opt-in (`threads` option or attribute): they need the threaded wasm build (`npm run build:threads`, which uses nightly Rust with `rust-src`) and a cross-origin isolated page (`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers). Keep those headers opt-in because they can break embeds.
 
