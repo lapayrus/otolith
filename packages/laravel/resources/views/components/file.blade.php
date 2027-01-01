@@ -1,5 +1,6 @@
 <otolith-file
     language="{{ $lang }}"
+    wire:ignore
     {{ $attributes->whereDoesntStartWith('wire:model') }}
 >
     <label>

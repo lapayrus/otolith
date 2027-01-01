@@ -1,5 +1,6 @@
 <otolith-mic
     language="{{ $lang }}"
+    wire:ignore
     {{ $attributes->whereDoesntStartWith('wire:model') }}
 >
     <button type="button" data-mic aria-pressed="false">Start microphone</button>

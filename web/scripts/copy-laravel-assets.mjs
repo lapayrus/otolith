@@ -10,9 +10,13 @@ const dist = path.join(web, "dist");
 const target = path.join(root, "packages/laravel/resources/dist");
 const files = [
   "index.js",
+  "index.js.map",
   "worker.js",
+  "worker.js.map",
   "mic-worklet.js",
+  "mic-worklet.js.map",
   "wasm-helper.js",
+  "wasm-helper.js.map",
   "otolith-simd.wasm",
   "otolith-relaxed.wasm",
 ];

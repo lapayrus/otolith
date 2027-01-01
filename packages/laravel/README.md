@@ -48,6 +48,6 @@ Text produced in the browser is **untrusted user input**. It is generated on the
 From the monorepo root, build and copy the browser assets before testing:
 
 ```bash
-cd web && npm run build && npm run build:laravel
-cd packages/laravel && composer update && vendor/bin/phpunit
+(cd web && npm run build && npm run build:laravel)
+(cd packages/laravel && composer update && vendor/bin/phpunit)
 ```

@@ -131,9 +131,9 @@ cargo test -p otolith
 cargo test -p otolith-cli
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
 RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
-cd web && npm ci && npm run typecheck && npm test
-cd web && npm run build && npm run build:laravel
-cd ../packages/laravel && composer update && vendor/bin/phpunit
+(cd web && npm ci && npm run typecheck && npm test)
+(cd web && npm run build && npm run build:laravel)
+(cd packages/laravel && composer update && vendor/bin/phpunit)
 ```
 
 `npm test` in `web/` builds the wasm variants and bundles the package, then runs Node unit tests and Chrome browser tests against the pinned models (fetch `en-ru-uk.tzf.gz`, `ar.tzf.gz`, `silero_vad.onnx.gz` and `tinypar.tpar.gz` first). Install nightly with `rustup toolchain install nightly --component rust-src` and run `npm run build:threads` before the tests to also build and test the opt-in threaded wasm modules. `npm run build:laravel` copies the browser runtime into `packages/laravel/resources/dist`, which is committed because Composer downloads do not run npm.
