@@ -115,6 +115,7 @@ export class OtolithClient {
   private tailWords: Word[] = [];
   private transcriptLanguage = "";
   private lastLanguage = "";
+  private languageEpoch = 0;
   private lastReportedError: Error | null = null;
   private operationEpoch = 0;
   private operationError: Error | null = null;
@@ -164,9 +165,10 @@ export class OtolithClient {
     try {
       this.emitState("preparing");
       if (closeToken !== this.closeCount) throw new Error("client closed");
+      const languageEpoch = this.languageEpoch;
       const stats = await this.loadWorker(language, closeToken);
       if (closeToken !== this.closeCount) throw new Error("client closed");
-      this.lastLanguage = language;
+      if (languageEpoch === this.languageEpoch) this.lastLanguage = language;
       if (this.inFlight === 1) this.emitState("ready");
       return stats;
     } catch (error) {
@@ -223,6 +225,10 @@ export class OtolithClient {
     try {
       this.resetTranscript(language);
       if (closeToken !== this.closeCount) throw new Error("client closed");
+      if (stopToken !== this.micStopCount) {
+        await closeContext();
+        return;
+      }
       this.emitState("preparing");
       if (closeToken !== this.closeCount) throw new Error("client closed");
     } catch (error) {
@@ -743,6 +749,7 @@ export class OtolithClient {
   private resetTranscript(language: string): void {
     this.transcriptLanguage = language;
     this.lastLanguage = language;
+    this.languageEpoch++;
     this.finalWords = [];
     this.openWords = [];
     this.tailWords = [];
@@ -756,7 +763,7 @@ export class OtolithClient {
     );
     return {
       text: formatWords(words),
-      words: realWords.slice(),
+      words: realWords,
       partial: this.openWords.length > 0 || this.tailWords.length > 0,
       language: this.transcriptLanguage,
     };
