@@ -55,6 +55,14 @@ class FileComponentTest extends TestCase
         $this->assertFalse($value->hasAttribute('name'));
     }
 
+    public function test_a_language_attribute_overrides_the_default_without_duplicate_attributes(): void
+    {
+        [$xpath, $html] = $this->render('<x-otolith::file language="hi" lang="en" />');
+
+        $this->assertSame('hi', $this->one($xpath, '//otolith-file')->getAttribute('language'));
+        $this->assertSame(1, substr_count($html, 'language="'));
+    }
+
     public function test_defaults_to_english_and_escapes_attributes(): void
     {
         [$xpath] = $this->render('<x-otolith::file />');

@@ -1659,18 +1659,29 @@ var HTMLElementBase = typeof HTMLElement === "undefined" ? class {
 var OtolithClientElement = class extends HTMLElementBase {
   client = null;
   micPending = false;
+  state = "idle";
+  connectedBefore = false;
   micButton;
   statusEl;
   transcriptEl;
   valueEl = null;
+  setStateAttribute(state) {
+    this.dataset.state = state;
+  }
   connectedCallback() {
     this.mount();
     this.micPending = false;
+    const reconnect = this.connectedBefore;
+    this.connectedBefore = true;
     this.initClient();
+    this.state = "idle";
     this.transcriptEl.textContent = "";
-    if (this.valueEl) this.valueEl.value = "";
     this.transcriptEl.dataset.partial = "false";
-    this.dataset.state = "idle";
+    this.setStateAttribute("idle");
+    if (reconnect && this.valueEl) {
+      this.valueEl.value = "";
+      this.valueEl.dispatchEvent(new Event("input", { bubbles: true }));
+    }
     this.statusEl.textContent = "Ready.";
     this.updateControls("idle");
   }
@@ -1738,7 +1749,7 @@ var OtolithClientElement = class extends HTMLElementBase {
     return run();
   }
   currentState() {
-    return this.dataset.state ?? "idle";
+    return this.state;
   }
   transcribeFile(file) {
     const client = this.client;
@@ -1755,8 +1766,9 @@ var OtolithClientElement = class extends HTMLElementBase {
     return run();
   }
   onState(state) {
-    const previous = this.dataset.state;
-    this.dataset.state = state;
+    const previous = this.state;
+    this.state = state;
+    this.setStateAttribute(state);
     if (state === "preparing") this.statusEl.textContent = "Preparing model\u2026";
     else if (state === "listening") this.statusEl.textContent = "Listening\u2026";
     else if (state === "transcribing") this.statusEl.textContent = "Transcribing\u2026";
@@ -1906,6 +1918,9 @@ var OtolithMicElement = class extends OtolithClientElement {
   currentLanguage() {
     return this.getAttribute("language")?.trim() || "en";
   }
+  setStateAttribute(state) {
+    this.statusEl.dataset.state = state;
+  }
   updateControls(state) {
     const busy = state === "preparing" || state === "transcribing";
     const listening = state === "listening";
@@ -1937,6 +1952,9 @@ var OtolithFileElement = class extends OtolithClientElement {
   }
   currentLanguage() {
     return this.getAttribute("language")?.trim() || "en";
+  }
+  setStateAttribute(state) {
+    this.statusEl.dataset.state = state;
   }
   updateControls(state) {
     const busy = state === "preparing" || state === "transcribing";

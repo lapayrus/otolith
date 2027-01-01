@@ -1,7 +1,6 @@
 <otolith-file
-    language="{{ $lang }}"
     wire:ignore.children
-    {{ $attributes->whereDoesntStartWith('wire:model') }}
+    {{ $attributes->whereDoesntStartWith('wire:model')->merge(['language' => $lang]) }}
 >
     <label>
         Audio file

@@ -397,7 +397,7 @@ test("Blade file element transcribes, shows live text and updates its bound valu
   }
 });
 
-test("reconnecting a Blade microphone element clears the old hidden value", async (t: TestContext) => {
+test("reconnecting a Blade microphone element clears the old hidden value and resets the bound model", async (t: TestContext) => {
   const { context } = await newContext();
   try {
     const page = await context.newPage();
@@ -405,32 +405,129 @@ test("reconnecting a Blade microphone element clears the old hidden value", asyn
     await page.goto(`${baseUrl}/`);
     await page.waitForFunction(() => Boolean(customElements.get("otolith-mic")));
     const result = await page.evaluate(() => {
-      document.body.innerHTML = `
-        <div id="first">
-          <otolith-mic language="en">
-            <button type="button" data-mic aria-pressed="false">Start microphone</button>
-            <p role="status" data-status>Ready.</p>
-            <section aria-label="Transcript">
-              <p data-transcript aria-live="polite" aria-atomic="true"></p>
-            </section>
-            <input type="hidden" data-otolith-value name="notes">
-          </otolith-mic>
-        </div>
-        <div id="second"></div>
+      document.body.innerHTML = `<div id="first"></div><div id="second"></div>`;
+      const element = document.createElement("otolith-mic");
+      element.setAttribute("language", "en");
+      element.innerHTML = `
+        <button type="button" data-mic aria-pressed="false">Start microphone</button>
+        <p role="status" data-status>Ready.</p>
+        <section aria-label="Transcript">
+          <p data-transcript aria-live="polite" aria-atomic="true"></p>
+        </section>
+        <input type="hidden" data-otolith-value name="notes" value="initial transcript">
       `;
-      const element = document.querySelector("otolith-mic")!;
-      element.querySelector<HTMLInputElement>("[data-otolith-value]")!.value = "old transcript";
+      const value = element.querySelector<HTMLInputElement>("[data-otolith-value]")!;
+      let inputs = 0;
+      value.addEventListener("input", () => inputs++);
+      document.querySelector("#first")!.append(element);
+      const first = { value: value.value, inputs };
+      value.value = "old transcript";
       element.querySelector("[data-transcript]")!.textContent = "old transcript";
       document.querySelector("#second")!.append(element);
       return {
-        value: element.querySelector<HTMLInputElement>("[data-otolith-value]")!.value,
+        first,
+        value: value.value,
         transcript: element.querySelector("[data-transcript]")!.textContent,
         status: element.querySelector("[data-status]")!.textContent,
+        inputs,
+        statusState: element.querySelector("[data-status]")!.getAttribute("data-state"),
       };
     });
+    assert.deepEqual(result.first, { value: "initial transcript", inputs: 0 });
     assert.equal(result.value, "");
     assert.equal(result.transcript, "");
     assert.equal(result.status, "Ready.");
+    assert.equal(result.inputs, 1);
+    assert.equal(result.statusState, "idle");
+  } finally {
+    await context.close();
+  }
+});
+
+test("a Livewire attribute morph during recording does not suppress the final change event", async (t: TestContext) => {
+  const { context } = await newContext();
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (error) => t.diagnostic(`pageerror: ${error.message}`));
+    await page.goto(`${baseUrl}/`);
+    const result = await page.evaluate(async () => {
+      document.body.innerHTML = `
+        <otolith-mic language="en">
+          <button type="button" data-mic aria-pressed="false">Start microphone</button>
+          <p role="status" data-status>Ready.</p>
+          <section aria-label="Transcript">
+            <p data-transcript aria-live="polite" aria-atomic="true"></p>
+          </section>
+          <input type="hidden" data-otolith-value wire:model="notes">
+        </otolith-mic>
+      `;
+      class FakeWorker {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+        onmessageerror: (() => void) | null = null;
+        postMessage(message: { type: string; id?: number; language?: string; sessionId?: number }) {
+          const send = (data: unknown) =>
+            queueMicrotask(() => {
+              if (this.onmessage) this.onmessage({ data });
+            });
+          if (message.type === "init") {
+            send({
+              type: "ready",
+              id: message.id,
+              language: message.language,
+              build: "simd",
+              threads: 1,
+              memoryBytes: 1024,
+            });
+          } else if (message.type === "session-start") {
+            send({ type: "session-started", id: message.id });
+          } else if (message.type === "session-push") {
+            send({
+              type: "events",
+              sessionId: message.sessionId,
+              events: [{ type: "partial", open: [{ text: "hello", start: 0, end: 1 }], tail: [] }],
+            });
+          } else if (message.type === "session-stop") {
+            send({
+              type: "finished",
+              id: message.id,
+              sessionId: message.sessionId,
+              events: [{ type: "replace", words: [{ text: "hello", start: 0, end: 1 }] }],
+            });
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = FakeWorker as unknown as typeof Worker;
+      const { OtolithClient } = await import("/index.js");
+      const element = document.querySelector("otolith-mic")!;
+      const value = element.querySelector<HTMLInputElement>("[data-otolith-value]")!;
+      let changes = 0;
+      value.addEventListener("change", () => changes++);
+      element.querySelector<HTMLButtonElement>("[data-mic]")!.click();
+      for (let i = 0; i < 200 && element.querySelector("[data-status]")?.textContent !== "Listening…"; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      // Livewire morphs the host attributes and removes runtime-only attributes.
+      element.removeAttribute("data-state");
+      element.querySelector("[data-status]")!.removeAttribute("data-state");
+      element.querySelector<HTMLButtonElement>("[data-mic]")!.click();
+      for (let i = 0; i < 200 && element.querySelector("[data-status]")?.textContent !== "Ready."; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return {
+        changes,
+        value: value.value,
+        transcript: element.querySelector("[data-transcript]")!.textContent,
+        clientReady: typeof OtolithClient === "function",
+        state: element.querySelector("[data-status]")!.getAttribute("data-state"),
+      };
+    });
+    assert.equal(result.clientReady, true);
+    assert.equal(result.changes, 1);
+    assert.equal(result.value, "hello");
+    assert.equal(result.transcript, "hello");
+    assert.equal(result.state, "ready");
   } finally {
     await context.close();
   }

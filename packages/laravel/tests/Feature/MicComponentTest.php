@@ -64,6 +64,14 @@ class MicComponentTest extends TestCase
         $this->assertSame('notes', $value->getAttribute('wire:model'));
     }
 
+    public function test_a_language_attribute_overrides_the_default_without_duplicate_attributes(): void
+    {
+        [$xpath, $html] = $this->render('<x-otolith::mic language="hi" lang="en" />');
+
+        $this->assertSame('hi', $this->one($xpath, '//otolith-mic')->getAttribute('language'));
+        $this->assertSame(1, substr_count($html, 'language="'));
+    }
+
     public function test_defaults_to_english_and_escapes_attributes(): void
     {
         [$xpath] = $this->render('<x-otolith::mic />');
