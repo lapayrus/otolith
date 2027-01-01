@@ -19,6 +19,7 @@ interface Pending {
 }
 
 interface OpenMic {
+  context: AudioContext;
   stop(): Promise<void>;
 }
 
@@ -42,6 +43,7 @@ async function openMicrophone(
     if (context.state === "suspended") await context.resume();
     let stopped = false;
     return {
+      context,
       stop: async () => {
         if (stopped) return;
         stopped = true;
@@ -87,9 +89,9 @@ export class OtolithClient {
   private nextId = 1;
 
   private mic: OpenMic | null = null;
+  private micContext: AudioContext | null = null;
   private micActive = false;
   private micReady = false;
-  private micOpening = false;
   private micGeneration = 0;
   private micStartPromise: Promise<void> | null = null;
   private micStopPromise: Promise<Transcript> | null = null;
@@ -104,6 +106,8 @@ export class OtolithClient {
   private transcriptLanguage = "";
   private lastLanguage = "";
   private lastReportedError: Error | null = null;
+  private operationEpoch = 0;
+  private operationError: Error | null = null;
   private state: ClientState = "idle";
   private transcribingFile = false;
   private closeCount = 0;
@@ -174,12 +178,17 @@ export class OtolithClient {
     const stopToken = this.micStopCount;
     // Create and resume the AudioContext inside the click gesture, before awaiting getUserMedia.
     const context = new AudioContext();
+    this.micContext = context;
     if (context.state === "suspended") void context.resume().catch(() => {});
+    const closeContext = async () => {
+      if (this.micContext === context) this.micContext = null;
+      await context.close().catch(() => {});
+    };
     try {
       if (this.micStopPromise) await this.micStopPromise.catch(() => {});
       if (closeToken !== this.closeCount) throw new Error("client closed");
       if (stopToken !== this.micStopCount) {
-        await context.close().catch(() => {});
+        await closeContext();
         return;
       }
       if (this.micActive) throw new Error("microphone is already active");
@@ -187,7 +196,7 @@ export class OtolithClient {
         throw new Error("wait for the file transcription to finish before starting the microphone");
       }
     } catch (error) {
-      await context.close().catch(() => {});
+      await closeContext();
       throw error;
     }
     const generation = ++this.micGeneration;
@@ -203,11 +212,17 @@ export class OtolithClient {
       this.emitState("preparing");
       if (closeToken !== this.closeCount) throw new Error("client closed");
     } catch (error) {
-      await context.close().catch(() => {});
+      await closeContext();
       this.finishOperation();
       throw error;
     }
-    const promise = this.runStartMicrophone(generation, language, context, closeToken);
+    const promise = this.runStartMicrophone(
+      generation,
+      language,
+      context,
+      closeToken,
+      closeContext,
+    );
     this.micStartPromise = promise;
     try {
       await promise;
@@ -221,6 +236,7 @@ export class OtolithClient {
     language: string,
     context: AudioContext,
     closeToken: number,
+    closeContext: () => Promise<void>,
   ): Promise<void> {
     let ownedMic: OpenMic | null = null;
     const stopOwned = async () => {
@@ -228,22 +244,16 @@ export class OtolithClient {
       const mic = ownedMic;
       ownedMic = null;
       await mic.stop().catch(() => {});
+      if (this.micContext === mic.context) this.micContext = null;
       if (this.mic === mic) this.mic = null;
     };
-    const closeContext = () => context.close().catch(() => {});
     try {
       await this.loadWorker(language, closeToken);
       if (generation !== this.micGeneration) {
         await closeContext();
         return;
       }
-      this.micOpening = true;
-      let mic: OpenMic;
-      try {
-        mic = await openMicrophone(context, (samples) => this.onMicChunk(samples));
-      } finally {
-        this.micOpening = false;
-      }
+      const mic = await openMicrophone(context, (samples) => this.onMicChunk(samples));
       ownedMic = mic;
       if (generation !== this.micGeneration) {
         await stopOwned();
@@ -307,18 +317,21 @@ export class OtolithClient {
     const generation = ++this.micGeneration;
     const sessionId = this.micSessionId;
     const pendingStart = this.micStartPromise;
-    const opening = this.micOpening;
     const mic = this.mic;
+    const pendingContext = this.micContext;
     this.mic = null;
     this.micActive = false;
     this.micReady = false;
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
     try {
-      if (mic) await mic.stop();
-      if (generation !== this.micGeneration) return this.transcript;
-      // If the microphone is opening, wait for startup to unwind and close it.
-      if (!mic && opening && pendingStart) await pendingStart.catch(() => {});
+      if (mic) {
+        await mic.stop().catch(() => {});
+        if (this.micContext === mic.context) this.micContext = null;
+      } else if (pendingContext) {
+        if (this.micContext === pendingContext) this.micContext = null;
+        await pendingContext.close().catch(() => {});
+      }
       if (generation !== this.micGeneration) return this.transcript;
       if (this.worker && this.workerReady) {
         const id = this.nextId++;
@@ -334,8 +347,7 @@ export class OtolithClient {
           if (generation === this.micGeneration && this.state !== "error") {
             const err = asError(error);
             if (this.worker && this.workerReady) this.terminateWorker(err);
-            this.emitState("error");
-            this.reportError(err);
+            this.reportFailure(err);
           }
         }
       }
@@ -347,10 +359,11 @@ export class OtolithClient {
         this.pendingMicSamples = 0;
         this.micSessionId = null;
         if (
-          this.inFlight === 0 &&
           this.state !== "error" &&
           this.state !== "ready" &&
-          this.state !== "idle"
+          this.state !== "idle" &&
+          (this.inFlight === 0 ||
+            (pendingStart !== null && mic === null && this.state === "preparing"))
         ) {
           this.emitState(this.worker && this.workerReady ? "ready" : "idle");
         }
@@ -364,22 +377,23 @@ export class OtolithClient {
   async transcribeFile(file: Blob, language: string): Promise<Transcript> {
     if (this.transcribingFile) throw new Error("a file is already being transcribed");
     const closeToken = this.closeCount;
+    const epoch = this.operationEpoch;
     this.transcribingFile = true;
     try {
       if (this.micActive || this.mic || this.micStopPromise) await this.stopMicrophone();
-      if (closeToken !== this.closeCount) throw new Error("client closed");
+      this.checkCancelled(closeToken, epoch);
       this.resetTranscript(language);
       this.inFlight++;
       this.clearIdleTimer();
       try {
         this.emitState("preparing");
-        if (closeToken !== this.closeCount) throw new Error("client closed");
+        this.checkCancelled(closeToken, epoch);
         await this.loadWorker(language, closeToken);
-        if (closeToken !== this.closeCount) throw new Error("client closed");
+        this.checkCancelled(closeToken, epoch);
         this.emitState("transcribing");
-        if (closeToken !== this.closeCount) throw new Error("client closed");
+        this.checkCancelled(closeToken, epoch);
         const samples = await decodeAudioFile(file, this.maxFileSeconds, this.maxFileBytes);
-        if (closeToken !== this.closeCount) throw new Error("client closed");
+        this.checkCancelled(closeToken, epoch);
         if (!this.worker || !this.workerReady) throw new Error("worker is not ready");
         const id = this.nextId++;
         const done = this.expect<Word[]>(id);
@@ -403,26 +417,38 @@ export class OtolithClient {
         return this.transcript;
       } catch (error) {
         const err = asError(error);
-        if (closeToken === this.closeCount) this.reportFailure(err);
+        if (closeToken === this.closeCount && epoch === this.operationEpoch) {
+          this.reportFailure(err);
+        }
         throw err;
       } finally {
         this.finishOperation();
       }
     } finally {
-      if (closeToken === this.closeCount) this.transcribingFile = false;
+      if (closeToken === this.closeCount && epoch === this.operationEpoch) {
+        this.transcribingFile = false;
+      }
     }
   }
 
   /** Ask the worker for its build, thread count and current linear memory size. */
   async getStats(): Promise<WorkerStats> {
     if (!this.worker || !this.workerReady) throw new Error("worker is not running");
+    const closeToken = this.closeCount;
     this.inFlight++;
     this.clearIdleTimer();
     try {
       const id = this.nextId++;
       const response = this.expect<WorkerStats>(id);
       this.worker.postMessage({ type: "stats", id } satisfies WorkerRequest);
-      const stats = await response;
+      let stats: WorkerStats;
+      try {
+        stats = await response;
+      } catch (error) {
+        const err = asError(error);
+        if (closeToken === this.closeCount) this.reportFailure(err);
+        throw err;
+      }
       if (this.lastLanguage && stats.language !== this.lastLanguage) {
         return { ...stats, language: this.lastLanguage };
       }
@@ -437,7 +463,6 @@ export class OtolithClient {
     this.closeCount++;
     this.clearIdleTimer();
     this.micGeneration++;
-    const pendingStart = this.micStartPromise;
     const mic = this.mic;
     this.mic = null;
     this.micActive = false;
@@ -447,9 +472,18 @@ export class OtolithClient {
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
     this.terminateWorker(new Error("client closed"));
-    if (mic) await mic.stop();
-    if (!mic && pendingStart) await pendingStart.catch(() => {});
+    if (mic) {
+      await mic.stop().catch(() => {});
+      if (this.micContext === mic.context) this.micContext = null;
+    }
+    await this.closePendingContext();
     if (this.state !== "idle") this.emitState("idle");
+  }
+
+  private async closePendingContext(): Promise<void> {
+    const context = this.micContext;
+    this.micContext = null;
+    if (context) await context.close().catch(() => {});
   }
 
   private async loadWorker(language: string, closeToken: number): Promise<WorkerStats> {
@@ -610,8 +644,12 @@ export class OtolithClient {
 
   /** A worker error without a request id (failed session-push) ends the whole session and worker. */
   private handleFatalError(error: Error): void {
+    this.operationEpoch++;
+    this.operationError = error;
     const mic = this.mic;
+    const micContext = this.micContext;
     this.mic = null;
+    this.micContext = null;
     this.micGeneration++;
     this.micActive = false;
     this.micReady = false;
@@ -619,7 +657,13 @@ export class OtolithClient {
     this.transcribingFile = false;
     this.pendingMicChunks = [];
     this.pendingMicSamples = 0;
-    if (mic) void mic.stop().catch(() => {});
+    if (mic) {
+      if (micContext === mic.context) this.micContext = null;
+      void mic.stop().catch(() => {});
+      void micContext?.close().catch(() => {});
+    } else {
+      void this.closePendingContext();
+    }
     this.terminateWorker(error);
     this.emitState("error");
     this.reportError(error);
@@ -767,6 +811,13 @@ export class OtolithClient {
     this.state = state;
     if (state !== "error") this.lastReportedError = null;
     this.options.onState?.(state);
+  }
+
+  private checkCancelled(closeToken: number, epoch: number): void {
+    if (closeToken !== this.closeCount) throw new Error("client closed");
+    if (epoch !== this.operationEpoch) {
+      throw this.operationError ?? new Error("worker failed");
+    }
   }
 
   private reportFailure(error: Error): void {
