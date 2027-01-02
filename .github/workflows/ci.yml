@@ -115,6 +115,9 @@ jobs:
         working-directory: web
       - run: npx playwright-core install --with-deps firefox webkit
         working-directory: web
+      # Firefox never starts an AudioContext without a sound device; PulseAudio
+      # provides a silent one.
+      - run: sudo apt-get install -y --no-install-recommends pulseaudio && pulseaudio --start --exit-idle-time=-1
       - run: npm run build:threads
         working-directory: web
       - run: npm run typecheck
