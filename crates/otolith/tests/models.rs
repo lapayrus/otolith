@@ -835,3 +835,29 @@ fn rejects_invalid_model_manifests() {
         Err(Error::Model(_))
     ));
 }
+
+#[test]
+fn assets_name_their_engine_and_unknown_engines_are_refused() {
+    let fixture = Fixture::new("ok.tzf", b"model bytes");
+    let mut value: Value = serde_json::from_str(&manifest(
+        "https://example.test",
+        "rev",
+        &[(&fixture, &["en"])],
+        &[("en", "ok.tzf")],
+    ))
+    .unwrap();
+    let catalog = ModelCatalog::from_json(&value.to_string()).unwrap();
+    assert_eq!(catalog.asset("ok.tzf").unwrap().engine, "tinyasr");
+
+    value["assets"]["ok.tzf.gz"]["engine"] = json!("whisper");
+    let catalog = ModelCatalog::from_json(&value.to_string()).unwrap();
+    let cache = TestDir::new("engine");
+    let manager = ModelManager::with_catalog(cache.path(), catalog);
+    let error = manager.load("ok.tzf", None).err().expect("unknown engine");
+    assert!(
+        matches!(&error, Error::Model(message) if message.contains("whisper")),
+        "{error}"
+    );
+    // Refused before anything is downloaded.
+    assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 0);
+}

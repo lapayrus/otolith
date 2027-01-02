@@ -4,8 +4,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use otolith::{
-    Engine, Error, ModelCatalog, ModelManager, ModelSource, Options, Transcript, decode_bytes,
-    decode_file,
+    AudioFile, Error, ModelAsset, ModelCatalog, ModelManager, ModelSource, Options, Transcript,
+    decode_bytes,
 };
 
 mod serve;
@@ -224,17 +224,9 @@ fn transcribe(args: TranscribeArgs, model_options: &ModelOptions) -> Result<(), 
     let manager = model_manager(model_options)?;
     validate_target(&manager, language.as_deref(), model.as_deref())?;
 
-    let pcm = read_audio(&input)?;
-    let paths = match (&language, &model) {
-        (Some(code), None) => manager.engine_paths(code)?,
-        (None, Some(name)) | (Some(_), Some(name)) => manager.engine_paths_for_asset(name)?,
-        (None, None) => unreachable!("target checked above"),
-    };
-
-    let mut engine = Engine::from_files(paths)?;
-    if let Some(threads) = threads {
-        engine.set_threads(threads);
-    }
+    let audio = Audio::read(&input)?;
+    let asset = selected_asset(&manager, language.as_deref(), model.as_deref())?;
+    let engine = manager.load(&asset.file, threads)?;
     let mut options = Options::default();
     if let Some(code) = &language {
         options = options.language(code);
@@ -245,7 +237,10 @@ fn transcribe(args: TranscribeArgs, model_options: &ModelOptions) -> Result<(), 
     if !vocabulary.is_empty() {
         options = options.vocabulary(vocabulary);
     }
-    let transcript = engine.transcribe(&pcm, &options)?;
+    let transcript = match &audio {
+        Audio::File(file) => engine.transcribe_file(file, &options)?,
+        Audio::Pcm(pcm) => engine.transcribe(pcm, &options)?,
+    };
     let output = render(format, &transcript)?;
     write_stdout(&output)
 }
@@ -275,8 +270,8 @@ fn validate_target(
         (None, None) => unreachable!("target checked above"),
     }
     if let Some(code) = language {
-        let languages = selected_languages(manager, language, model)?;
-        if resolve_language(&languages, code).is_none() {
+        let asset = selected_asset(manager, language, model)?;
+        if resolve_language(&asset.languages, code).is_none() {
             return Err(CliError::new(
                 EXIT_LANGUAGE,
                 format!("language {code:?} is not supported by the selected model"),
@@ -286,18 +281,15 @@ fn validate_target(
     Ok(())
 }
 
-pub(crate) fn selected_languages(
-    manager: &ModelManager,
+/// The model to load: `--model` when given, else the one for `--language`.
+pub(crate) fn selected_asset<'a>(
+    manager: &'a ModelManager,
     language: Option<&str>,
     model: Option<&str>,
-) -> Result<Vec<String>, CliError> {
+) -> Result<&'a ModelAsset, Error> {
     match (language, model) {
-        (_, Some(name)) => Ok(manager.catalog().asset(name)?.languages.clone()),
-        (Some(code), None) => Ok(manager
-            .catalog()
-            .asset_for_language(code)?
-            .languages
-            .clone()),
+        (_, Some(name)) => manager.catalog().asset(name),
+        (Some(code), None) => manager.catalog().asset_for_language(code),
         (None, None) => unreachable!("target checked above"),
     }
 }
@@ -327,16 +319,22 @@ pub(crate) fn resolve_language<'a>(languages: &'a [String], code: &str) -> Optio
         .map(String::as_str)
 }
 
-fn read_audio(input: &str) -> Result<Vec<f32>, CliError> {
-    if input == "-" {
+enum Audio {
+    File(AudioFile),
+    Pcm(Vec<f32>),
+}
+
+impl Audio {
+    fn read(input: &str) -> Result<Self, CliError> {
+        if input != "-" {
+            return Ok(Self::File(AudioFile::open(input, None)?));
+        }
         let mut bytes = Vec::new();
-        let mut stdin = io::stdin().lock();
-        stdin
+        io::stdin()
+            .lock()
             .read_to_end(&mut bytes)
             .map_err(|error| CliError::io("read standard input", error))?;
-        Ok(decode_bytes(&bytes)?)
-    } else {
-        Ok(decode_file(input)?)
+        Ok(Self::Pcm(decode_bytes(&bytes)?))
     }
 }
 

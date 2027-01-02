@@ -105,18 +105,93 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: rustup default 1.100.1
       - run: rustup target add wasm32-unknown-unknown
       - run: rustup toolchain install nightly --profile minimal --component rust-src
       - name: Fetch models
         run: python3 scripts/fetch-models.py "$HOME/.cache/otolith/models" en-ru-uk.tzf.gz ar.tzf.gz silero_vad.onnx.gz tinypar.tpar.gz
       - run: npm ci
         working-directory: web
+      - run: npx playwright-core install --with-deps firefox webkit
+        working-directory: web
+      # Firefox never starts an AudioContext without a sound device; PulseAudio
+      # provides a silent one.
+      - run: sudo apt-get install -y --no-install-recommends pulseaudio && pulseaudio --start --exit-idle-time=-1
       - run: npm run build:threads
         working-directory: web
       - run: npm run typecheck
         working-directory: web
       - run: npm test
         working-directory: web
+      - name: Check Laravel assets match the web build
+        run: |
+          npm run build:laravel
+          git diff --exit-code -- \
+            ../packages/laravel/resources/dist/*.js \
+            ../packages/laravel/resources/dist/*.js.map \
+            ../packages/laravel/resources/dist/*.wasm \
+            ../packages/laravel/resources/models.json
+        working-directory: web
+
+  laravel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { laravel: 12, testbench: 10 }
+          - { laravel: 13, testbench: 11 }
+    name: laravel ${{ matrix.laravel }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: composer update --with "orchestra/testbench:^${{ matrix.testbench }}.0" --prefer-dist --no-interaction --no-progress
+        working-directory: packages/laravel
+      - run: vendor/bin/phpunit
+        working-directory: packages/laravel
+
+  laravel-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: packages/laravel-rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
+      - run: rustup default 1.100.1
+      - run: cargo fmt -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --features ai -- -D warnings
+      - run: cargo test --locked
+      - run: cargo test --locked --features ai
+
+  laravel-go:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: packages/laravel-go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The runner's Go downloads the toolchain that go.mod asks for.
+      - run: go mod tidy -diff
+        if: runner.os == 'Linux'
+      - run: go vet ./...
+      - run: test -z "$(gofmt -l .)"
+        if: runner.os == 'Linux'
+      - run: go test -race ./...
 
   accuracy:
     runs-on: ubuntu-latest

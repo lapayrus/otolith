@@ -6,6 +6,8 @@ members = [
     "crates/otolith-engine",
     "crates/otolith-wasm",
 ]
+# Separate workspace: Laravel's dependencies stay out of the engine's lockfile.
+exclude = ["packages/laravel-rust"]
 
 [profile.release]
 opt-level = 3

@@ -5,13 +5,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use otolith::{Engine, Error, Options, SAMPLE_RATE, Transcript, decode_file_with_limit};
+use otolith::{AudioFile, Error, Options, Recognizer, SAMPLE_RATE, Transcript};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    CliError, MAX_BEAM, ModelOptions, ServeArgs, model_manager, resolve_language,
-    selected_languages, validate_target,
+    CliError, MAX_BEAM, ModelOptions, ServeArgs, model_manager, resolve_language, selected_asset,
+    validate_target,
 };
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -92,32 +92,21 @@ struct Context {
     manager: otolith::ModelManager,
     language: Option<String>,
     languages: Vec<String>,
-    model: Option<String>,
+    model: String,
     threads: Option<usize>,
     max_file_bytes: u64,
     max_samples: usize,
     job_timeout: Duration,
-    engine: Mutex<Option<Arc<Engine>>>,
+    engine: Mutex<Option<Arc<dyn Recognizer>>>,
 }
 
 impl Context {
-    fn engine(&self) -> Result<Arc<Engine>, ServeError> {
+    fn engine(&self) -> Result<Arc<dyn Recognizer>, ServeError> {
         let mut slot = lock(&self.engine);
         if let Some(engine) = slot.as_ref() {
             return Ok(Arc::clone(engine));
         }
-        let paths = match (&self.language, &self.model) {
-            (Some(code), None) => self.manager.engine_paths(code)?,
-            (None, Some(name)) | (Some(_), Some(name)) => {
-                self.manager.engine_paths_for_asset(name)?
-            }
-            (None, None) => unreachable!("target validated at startup"),
-        };
-        let mut engine = Engine::from_files(paths)?;
-        if let Some(threads) = self.threads {
-            engine.set_threads(threads);
-        }
-        let engine = Arc::new(engine);
+        let engine: Arc<dyn Recognizer> = self.manager.load(&self.model, self.threads)?.into();
         *slot = Some(Arc::clone(&engine));
         Ok(engine)
     }
@@ -214,12 +203,13 @@ fn prepare(args: &ServeArgs, model_options: &ModelOptions) -> Result<ServeConfig
     }
     let manager = model_manager(model_options)?;
     validate_target(&manager, args.language.as_deref(), args.model.as_deref())?;
-    let languages = selected_languages(&manager, args.language.as_deref(), args.model.as_deref())?;
+    let asset = selected_asset(&manager, args.language.as_deref(), args.model.as_deref())?;
+    let (languages, model) = (asset.languages.clone(), asset.file.clone());
     let context = Arc::new(Context {
         manager,
         language: args.language.clone(),
         languages,
-        model: args.model.clone(),
+        model,
         threads: args.threads,
         max_file_bytes: args.max_file_bytes,
         max_samples: usize::try_from(args.max_duration.saturating_mul(u64::from(SAMPLE_RATE)))
@@ -415,7 +405,7 @@ fn transcribe_request(request: Request, context: &Context) -> Result<Value, Serv
             context.max_file_bytes
         )));
     }
-    let pcm = decode_file_with_limit(&path, context.max_samples).map_err(|error| match error {
+    let audio = AudioFile::open(&path, Some(context.max_samples)).map_err(|error| match error {
         Error::Limit(message) => ServeError::Limit(format!("audio in {path:?}: {message}")),
         error => ServeError::from(error),
     })?;
@@ -430,7 +420,7 @@ fn transcribe_request(request: Request, context: &Context) -> Result<Value, Serv
     if !vocabulary.is_empty() {
         options = options.vocabulary(vocabulary);
     }
-    let transcript = engine.transcribe(&pcm, &options)?;
+    let transcript = engine.transcribe_file(&audio, &options)?;
     Ok(success_response(&transcript))
 }
 

@@ -1,0 +1,47 @@
+{
+  "name": "otolith/laravel",
+  "description": "Private speech-to-text for Laravel",
+  "license": "Apache-2.0",
+  "type": "library",
+  "require": {
+    "php": "^8.3",
+    "illuminate/console": "^12.0|^13.0",
+    "illuminate/support": "^12.0|^13.0",
+    "illuminate/view": "^12.0|^13.0"
+  },
+  "require-dev": {
+    "laravel/ai": "^1.0",
+    "livewire/livewire": "^4.0",
+    "orchestra/testbench": "^10.0|^11.0",
+    "phpunit/phpunit": "^11.5|^12.0"
+  },
+  "suggest": {
+    "laravel/ai": "Transcribe with online providers through the ai:<provider> drivers."
+  },
+  "autoload": {
+    "psr-4": {
+      "Otolith\\Laravel\\": "src/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "Otolith\\Laravel\\Tests\\": "tests/"
+    }
+  },
+  "extra": {
+    "laravel": {
+      "providers": [
+        "Otolith\\Laravel\\OtolithServiceProvider"
+      ],
+      "aliases": {
+        "Otolith": "Otolith\\Laravel\\Facades\\Otolith"
+      }
+    }
+  },
+  "scripts": {
+    "test": "phpunit"
+  },
+  "config": {
+    "sort-packages": true
+  }
+}

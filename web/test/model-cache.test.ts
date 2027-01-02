@@ -81,7 +81,7 @@ test("model cache downloads once, verifies, caches compressed bytes and decompre
   assert.equal(progress.at(-1)?.[0], asset.compressed_size);
 });
 
-test("tampered downloaded and cached models are refused", async () => {
+test("tampered downloads are refused and a tampered cached model is replaced", async () => {
   const { asset, gzip } = await pinnedAsset("recognizer");
   const storage = new FakeCacheStorage();
   const baseOptions = {
@@ -106,7 +106,16 @@ test("tampered downloaded and cached models are refused", async () => {
   const key = [...storage.cache.entries.keys()][0]!;
   const corrupted = new Uint8Array(asset.compressed_size);
   storage.cache.entries.set(key, responseFor(corrupted));
-  await assert.rejects(good.load(asset), /cached model/);
+  assert.deepEqual(await good.load(asset), await gunzip(gzip));
+  const stored = new Uint8Array(await storage.cache.entries.get(key)!.clone().arrayBuffer());
+  assert.deepEqual(stored, new Uint8Array(gzip), "the damaged copy was replaced");
+
+  storage.cache.entries.set(key, responseFor(corrupted));
+  const offline = new ModelCache({
+    ...baseOptions,
+    fetcher: (async () => responseFor(corrupted)) as typeof fetch,
+  });
+  await assert.rejects(offline.load(asset), /SHA-256/, "damaged bytes are never returned");
 });
 
 test("blocked or full Cache Storage falls back to the verified download", async () => {

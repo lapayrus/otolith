@@ -9,10 +9,12 @@ use flate2::read::GzDecoder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::engine::EnginePaths;
+use crate::engine::{Engine, EnginePaths, Recognizer};
 use crate::error::Error;
 
 const MANIFEST: &str = include_str!("../../../models.json");
+/// Engine of catalog assets that do not name one.
+const DEFAULT_ENGINE: &str = "tinyasr";
 const VAD_FILE: &str = "silero_vad.onnx";
 const LID_FILE: &str = "tinylid.bin";
 const PARAGRAPHS_FILE: &str = "tinypar.tpar";
@@ -33,6 +35,12 @@ struct RawAsset {
     sha256: String,
     #[serde(default)]
     languages: Vec<String>,
+    #[serde(default = "default_engine")]
+    engine: String,
+}
+
+fn default_engine() -> String {
+    DEFAULT_ENGINE.to_string()
 }
 
 /// One pinned model archive from `models.json`.
@@ -48,6 +56,8 @@ pub struct ModelAsset {
     pub sha256: String,
     /// Language codes covered by this recognizer model.
     pub languages: Vec<String>,
+    /// Engine that runs this model; `tinyasr` unless `models.json` names one.
+    pub engine: String,
 }
 
 impl ModelAsset {
@@ -140,6 +150,7 @@ impl ModelCatalog {
                     compressed_size: raw_asset.compressed_size,
                     sha256: raw_asset.sha256.to_ascii_lowercase(),
                     languages: raw_asset.languages,
+                    engine: raw_asset.engine,
                 },
             );
         }
@@ -328,6 +339,24 @@ impl ModelManager {
     pub fn engine_paths_for_asset(&self, name: &str) -> Result<EnginePaths, Error> {
         let asr = self.ensure_asset(name)?;
         self.shared_engine_paths(asr)
+    }
+
+    /// Download and load a recognizer model (by archive or file name) with the
+    /// engine named in the catalog. New offline engines are added here.
+    pub fn load(&self, name: &str, threads: Option<usize>) -> Result<Box<dyn Recognizer>, Error> {
+        let asset = self.catalog.asset(name)?;
+        match asset.engine.as_str() {
+            DEFAULT_ENGINE => {
+                let mut engine = Engine::from_files(self.engine_paths_for_asset(name)?)?;
+                if let Some(threads) = threads {
+                    engine.set_threads(threads);
+                }
+                Ok(Box::new(engine))
+            }
+            engine => Err(Error::Model(format!(
+                "model {name:?} needs engine {engine:?}, which this build does not include"
+            ))),
+        }
     }
 
     fn shared_engine_paths(&self, asr: PathBuf) -> Result<EnginePaths, Error> {
