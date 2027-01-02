@@ -28,7 +28,7 @@ Audio leaves the server only when an application selects an online driver.
 
 ## Audio decoding
 
-`otolith::decode_file` and `otolith::decode_bytes` decode MP3, AAC-LC (MP4/M4A), FLAC, WAV, OGG/Vorbis and WebM/Opus to mono 16 kHz `f32` samples for `Engine::transcribe`. `decode_file_with_limit` returns `Error::Limit` once the decoded audio exceeds a sample cap; native decoding stops within about five seconds of the cap (to allow codec delay and end-padding trims) and the `ffmpeg` fallback stops reading at the cap. `AudioFile` with `Engine::transcribe_file` keeps recordings over ten minutes out of memory: it decodes them once to check them and again, in pieces, while transcribing.
+`otolith::decode_file` and `otolith::decode_bytes` decode MP3, AAC-LC (MP4/M4A), FLAC, WAV, OGG/Vorbis and WebM/Opus to mono 16 kHz `f32` samples for `Engine::transcribe`. `decode_file_with_limit` returns `Error::Limit` once the decoded audio exceeds a sample cap; native decoding stops within about five seconds of the cap (to allow codec delay and end-padding trims) and the `ffmpeg` fallback stops reading at the cap. `AudioFile` with `Engine::transcribe_file` keeps recordings over two minutes out of memory: it decodes them once to check them and again, in pieces, while transcribing.
 
 Opus uses the pure-Rust `symphonia-opus` decoder, which plugs into Symphonia's Ogg, WebM and MP4 demuxers and matched libopus within 1e-6 on our fixture at about the same speed. On that 1.5 s stereo clip, the alternative pure-Rust `opus-decoder` crate also matched libopus (~2e-5 max error) but decoded ~220x slower, while libopus itself requires the system library. Other formats are passed to `ffmpeg` when it is installed and on `PATH`.
 

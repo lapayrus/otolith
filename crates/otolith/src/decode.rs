@@ -36,8 +36,8 @@ static CODECS: LazyLock<CodecRegistry> = LazyLock::new(|| {
 /// Receives decoded mono 16 kHz samples, in order.
 type Sink<'a> = &'a mut dyn FnMut(&[f32]);
 
-/// Audio up to this length stays in memory after [`AudioFile::open`] (38 MiB).
-const MAX_BUFFERED_SAMPLES: usize = 10 * 60 * SAMPLE_RATE as usize;
+/// Audio up to this length stays in memory after [`AudioFile::open`] (8 MiB).
+const MAX_BUFFERED_SAMPLES: usize = 2 * 60 * SAMPLE_RATE as usize;
 
 /// An audio file that has been checked to decode completely.
 ///
