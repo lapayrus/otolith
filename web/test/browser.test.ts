@@ -838,9 +838,15 @@ test("a helper failure during live microphone stops capture and reports once", a
       for (let i = 0; i < 200 && !states.includes("error"); i++) {
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      const trackStates = globalThis.__micStreams.flatMap((stream) =>
-        stream.getTracks().map((track) => track.readyState),
-      );
+      // Capture ends after the worklet flushes, at most 500 ms after the error.
+      const readTracks = () =>
+        globalThis.__micStreams.flatMap((stream) =>
+          stream.getTracks().map((track) => track.readyState),
+        );
+      for (let i = 0; i < 80 && readTracks().includes("live"); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const trackStates = readTracks();
       const transcript = await client.stopMicrophone();
       await client.close();
       return { states, errors, trackStates, text: transcript.text };
