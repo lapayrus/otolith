@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use tinyasr::lid::Model as LidModel;
 use tinyasr::{DEFAULT_BEAM, DEFAULT_CONTEXT_SCORE, Models, Transcription};
 
+use crate::decode::AudioFile;
 use crate::error::Error;
 use crate::result::{Transcript, Word};
 
@@ -109,11 +110,21 @@ pub trait Recognizer: Send + Sync {
     /// Return an error for a language the model cannot recognize. Beam width
     /// and vocabulary are hints that an engine without them may ignore.
     fn transcribe(&self, pcm: &[f32], options: &Options) -> Result<Transcript, Error>;
+
+    /// Transcribe a checked audio file. Engines that accept audio in pieces
+    /// should override this, so long recordings are not held in memory.
+    fn transcribe_file(&self, audio: &AudioFile, options: &Options) -> Result<Transcript, Error> {
+        self.transcribe(&audio.to_pcm()?, options)
+    }
 }
 
 impl Recognizer for Engine {
     fn transcribe(&self, pcm: &[f32], options: &Options) -> Result<Transcript, Error> {
         Engine::transcribe(self, pcm, options)
+    }
+
+    fn transcribe_file(&self, audio: &AudioFile, options: &Options) -> Result<Transcript, Error> {
+        Engine::transcribe_file(self, audio, options)
     }
 }
 
@@ -214,8 +225,33 @@ impl Engine {
                 detected.language
             }
         };
+        self.run(&language, options, |sink| {
+            sink(pcm);
+            Ok(())
+        })
+    }
+
+    /// Transcribe a checked audio file. With a language set, the audio is
+    /// streamed; detecting the language needs the whole recording in memory.
+    pub fn transcribe_file(
+        &self,
+        audio: &AudioFile,
+        options: &Options,
+    ) -> Result<Transcript, Error> {
+        match &options.language {
+            Some(language) => self.run(language, options, |sink| audio.stream(sink)),
+            None => self.transcribe(&audio.to_pcm()?, options),
+        }
+    }
+
+    fn run(
+        &self,
+        language: &str,
+        options: &Options,
+        feed: impl FnOnce(&mut dyn FnMut(&[f32])) -> Result<(), Error>,
+    ) -> Result<Transcript, Error> {
         let mut transcriber =
-            Transcription::new(&self.models, &language, options.beam).map_err(Error::Language)?;
+            Transcription::new(&self.models, language, options.beam).map_err(Error::Language)?;
         let resolved_language = transcriber.lang().to_string();
         if !options.vocabulary.is_empty() {
             let phrases: Vec<&str> = options.vocabulary.iter().map(String::as_str).collect();
@@ -223,12 +259,14 @@ impl Engine {
         }
 
         let mut words = Vec::new();
-        for chunk in pcm.chunks(PUSH_CHUNK_SAMPLES) {
-            transcriber.push(chunk);
-            for piece in transcriber.by_ref() {
-                words.extend(piece.into_iter().map(word));
+        feed(&mut |pcm| {
+            for chunk in pcm.chunks(PUSH_CHUNK_SAMPLES) {
+                transcriber.push(chunk);
+                for piece in transcriber.by_ref() {
+                    words.extend(piece.into_iter().map(word));
+                }
             }
-        }
+        })?;
         transcriber.finish();
         for piece in transcriber {
             words.extend(piece.into_iter().map(word));

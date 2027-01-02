@@ -4,8 +4,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use otolith::{
-    Error, ModelAsset, ModelCatalog, ModelManager, ModelSource, Options, Transcript, decode_bytes,
-    decode_file,
+    AudioFile, Error, ModelAsset, ModelCatalog, ModelManager, ModelSource, Options, Transcript,
+    decode_bytes,
 };
 
 mod serve;
@@ -224,7 +224,7 @@ fn transcribe(args: TranscribeArgs, model_options: &ModelOptions) -> Result<(), 
     let manager = model_manager(model_options)?;
     validate_target(&manager, language.as_deref(), model.as_deref())?;
 
-    let pcm = read_audio(&input)?;
+    let audio = Audio::read(&input)?;
     let asset = selected_asset(&manager, language.as_deref(), model.as_deref())?;
     let engine = manager.load(&asset.file, threads)?;
     let mut options = Options::default();
@@ -237,7 +237,10 @@ fn transcribe(args: TranscribeArgs, model_options: &ModelOptions) -> Result<(), 
     if !vocabulary.is_empty() {
         options = options.vocabulary(vocabulary);
     }
-    let transcript = engine.transcribe(&pcm, &options)?;
+    let transcript = match &audio {
+        Audio::File(file) => engine.transcribe_file(file, &options)?,
+        Audio::Pcm(pcm) => engine.transcribe(pcm, &options)?,
+    };
     let output = render(format, &transcript)?;
     write_stdout(&output)
 }
@@ -316,16 +319,22 @@ pub(crate) fn resolve_language<'a>(languages: &'a [String], code: &str) -> Optio
         .map(String::as_str)
 }
 
-fn read_audio(input: &str) -> Result<Vec<f32>, CliError> {
-    if input == "-" {
+enum Audio {
+    File(AudioFile),
+    Pcm(Vec<f32>),
+}
+
+impl Audio {
+    fn read(input: &str) -> Result<Self, CliError> {
+        if input != "-" {
+            return Ok(Self::File(AudioFile::open(input, None)?));
+        }
         let mut bytes = Vec::new();
-        let mut stdin = io::stdin().lock();
-        stdin
+        io::stdin()
+            .lock()
             .read_to_end(&mut bytes)
             .map_err(|error| CliError::io("read standard input", error))?;
-        Ok(decode_bytes(&bytes)?)
-    } else {
-        Ok(decode_file(input)?)
+        Ok(Self::Pcm(decode_bytes(&bytes)?))
     }
 }
 

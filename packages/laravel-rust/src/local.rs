@@ -5,7 +5,7 @@ use futures_util::future::BoxFuture;
 use laravel::abort_with;
 use laravel::task;
 use otolith::{
-    Error, ModelManager, Options, Recognizer, SAMPLE_RATE, Transcript, decode_file_with_limit,
+    AudioFile, Error, ModelManager, Options, Recognizer, SAMPLE_RATE, Transcript,
 };
 use tokio::sync::Semaphore;
 
@@ -51,9 +51,9 @@ impl Shared {
             .as_deref()
             .ok_or_else(|| Error::Language("the local driver needs a language".to_string()))?;
         let asset = self.manager.catalog().asset_for_language(language)?;
-        let pcm = decode_file_with_limit(path, self.max_samples)?;
+        let audio = AudioFile::open(path, Some(self.max_samples))?;
         let recognizer = self.recognizer(&asset.file)?;
-        recognizer.transcribe(&pcm, options)
+        recognizer.transcribe_file(&audio, options)
     }
 
     fn recognizer(&self, model: &str) -> Result<Arc<dyn Recognizer>, Error> {

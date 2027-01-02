@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use otolith::{Error, Options, Recognizer, SAMPLE_RATE, Transcript, decode_file_with_limit};
+use otolith::{AudioFile, Error, Options, Recognizer, SAMPLE_RATE, Transcript};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -405,7 +405,7 @@ fn transcribe_request(request: Request, context: &Context) -> Result<Value, Serv
             context.max_file_bytes
         )));
     }
-    let pcm = decode_file_with_limit(&path, context.max_samples).map_err(|error| match error {
+    let audio = AudioFile::open(&path, Some(context.max_samples)).map_err(|error| match error {
         Error::Limit(message) => ServeError::Limit(format!("audio in {path:?}: {message}")),
         error => ServeError::from(error),
     })?;
@@ -420,7 +420,7 @@ fn transcribe_request(request: Request, context: &Context) -> Result<Value, Serv
     if !vocabulary.is_empty() {
         options = options.vocabulary(vocabulary);
     }
-    let transcript = engine.transcribe(&pcm, &options)?;
+    let transcript = engine.transcribe_file(&audio, &options)?;
     Ok(success_response(&transcript))
 }
 
