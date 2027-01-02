@@ -60,7 +60,8 @@ function launch(name: string, profile: string): Promise<BrowserContext> {
 /** Replaces the microphone with one that plays the fixture; only Chromium has a flag for this. */
 async function fakeMicrophone(page: Page): Promise<void> {
   await page.addInitScript(() => {
-    navigator.mediaDevices.getUserMedia = async () => {
+    // On the prototype, because WebKit may recreate navigator.mediaDevices.
+    MediaDevices.prototype.getUserMedia = async () => {
       const context = new AudioContext();
       const data = await (await fetch("/fixture.wav")).arrayBuffer();
       const source = context.createBufferSource();
