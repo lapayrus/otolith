@@ -13,7 +13,10 @@ export {
 export { catalog, type ModelAsset, type ModelsCatalog } from "./models";
 export { decodeAudioFile, formatWords, SAMPLE_RATE } from "./audio";
 export {
+  defineOtolithComponents,
   defineOtolithTranscriber,
+  OtolithFileElement,
+  OtolithMicElement,
   OtolithTranscriberElement,
 } from "./widget";
 export type {
@@ -27,5 +30,6 @@ export type {
   WorkerStats,
 } from "./types";
 
-import { defineOtolithTranscriber } from "./widget";
+import { defineOtolithComponents, defineOtolithTranscriber } from "./widget";
 defineOtolithTranscriber();
+defineOtolithComponents();

@@ -19,6 +19,7 @@
     "build:wasm": "node scripts/build-wasm.mjs",
     "build:threads": "node scripts/build-wasm.mjs --threads",
     "build": "npm run build:wasm && node scripts/build.mjs",
+    "build:laravel": "node scripts/copy-laravel-assets.mjs",
     "typecheck": "npm run check:models && tsc --noEmit",
     "test": "npm run check:models && npm run build && node --test --test-timeout=120000 test/*.test.ts",
     "check:models": "node scripts/generate-models.mjs --check"

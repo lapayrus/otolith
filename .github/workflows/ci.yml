@@ -105,6 +105,8 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: rustup default 1.100.1
       - run: rustup target add wasm32-unknown-unknown
       - run: rustup toolchain install nightly --profile minimal --component rust-src
       - name: Fetch models
@@ -117,6 +119,26 @@ jobs:
         working-directory: web
       - run: npm test
         working-directory: web
+      - name: Check Laravel assets match the web build
+        run: |
+          npm run build:laravel
+          git diff --exit-code -- \
+            ../packages/laravel/resources/dist/*.js \
+            ../packages/laravel/resources/dist/*.js.map \
+            ../packages/laravel/resources/dist/*.wasm
+        working-directory: web
+
+  laravel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: composer update --prefer-dist --no-interaction --no-progress
+        working-directory: packages/laravel
+      - run: vendor/bin/phpunit
+        working-directory: packages/laravel
 
   laravel-rust:
     runs-on: ubuntu-latest
