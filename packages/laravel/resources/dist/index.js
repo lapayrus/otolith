@@ -714,19 +714,12 @@ var ModelCache = class {
           bytes = void 0;
         }
         if (bytes) {
-          if (bytes.length !== asset.compressed_size) {
-            throw new Error(
-              `cached model ${asset.gzip}: size ${bytes.length} does not match pinned ${asset.compressed_size}; refusing tampered or corrupt model`
-            );
+          if (bytes.length === asset.compressed_size && await sha256Hex(bytes) === asset.sha256) {
+            onProgress?.(asset.compressed_size, asset.compressed_size, true);
+            compressed = bytes;
+          } else {
+            await cache.delete(url).catch(() => false);
           }
-          const digest = await sha256Hex(bytes);
-          if (digest !== asset.sha256) {
-            throw new Error(
-              `cached model ${asset.gzip}: SHA-256 ${digest} does not match pinned ${asset.sha256}; refusing tampered or corrupt model`
-            );
-          }
-          onProgress?.(asset.compressed_size, asset.compressed_size, true);
-          compressed = bytes;
         }
       }
     }

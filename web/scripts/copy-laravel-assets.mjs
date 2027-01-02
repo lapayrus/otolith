@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Copies the built browser runtime into the Laravel package's publishable assets.
+// Copies the built browser runtime into the Laravel package's resources.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,4 +32,6 @@ for (const file of files) {
   fs.copyFileSync(source, destination);
   fs.chmodSync(destination, 0o644);
 }
+// The model list that `php artisan otolith:models` shows.
+fs.copyFileSync(path.join(root, "models.json"), path.join(target, "../models.json"));
 console.log(`copied ${files.length} browser assets to packages/laravel/resources/dist`);

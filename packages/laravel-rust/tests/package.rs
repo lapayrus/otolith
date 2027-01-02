@@ -50,6 +50,10 @@ fn configure() -> ApplicationBuilder {
                     let transcript = otolith.file(sample()).language("hi").transcribe().await?;
                     laravel::Result::<String>::Ok(transcript.text().to_owned())
                 });
+                route.get("/unreadable", async |otolith: Inject<Otolith>| {
+                    let transcript = otolith.file("Cargo.toml").transcribe().await?;
+                    laravel::Result::<String>::Ok(transcript.text().to_owned())
+                });
                 route.get("/fleurs", async |otolith: Inject<Otolith>| {
                     let transcript = otolith.file(fleurs_clip()).transcribe().await?;
                     assert!(!transcript.words().is_empty());
@@ -90,6 +94,20 @@ async fn files_over_the_size_limit_never_reach_a_driver() {
         .get("/transcribe")
         .await
         .assert_status(413);
+}
+
+#[laravel::test]
+async fn unreadable_audio_is_refused_without_naming_the_server_path() {
+    let response = configure()
+        .create()
+        .get("/unreadable")
+        .header("accept", "application/json")
+        .await;
+    response
+        .assert_status(422)
+        .assert_see("could not be read")
+        .assert_dont_see("Cargo.toml")
+        .assert_dont_see(env!("CARGO_MANIFEST_DIR"));
 }
 
 #[cfg(feature = "ai")]

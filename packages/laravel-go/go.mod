@@ -2,7 +2,10 @@ module github.com/lapayrus/otolith/packages/laravel-go
 
 go 1.27
 
-require go.laravel.com v0.7.0
+require (
+	github.com/Microsoft/go-winio v0.6.4
+	go.laravel.com v0.7.0
+)
 
 require (
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect

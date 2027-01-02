@@ -113,6 +113,8 @@ jobs:
         run: python3 scripts/fetch-models.py "$HOME/.cache/otolith/models" en-ru-uk.tzf.gz ar.tzf.gz silero_vad.onnx.gz tinypar.tpar.gz
       - run: npm ci
         working-directory: web
+      - run: npx playwright-core install --with-deps firefox webkit
+        working-directory: web
       - run: npm run build:threads
         working-directory: web
       - run: npm run typecheck
@@ -125,17 +127,25 @@ jobs:
           git diff --exit-code -- \
             ../packages/laravel/resources/dist/*.js \
             ../packages/laravel/resources/dist/*.js.map \
-            ../packages/laravel/resources/dist/*.wasm
+            ../packages/laravel/resources/dist/*.wasm \
+            ../packages/laravel/resources/models.json
         working-directory: web
 
   laravel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { laravel: 12, testbench: 10 }
+          - { laravel: 13, testbench: 11 }
+    name: laravel ${{ matrix.laravel }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: composer update --prefer-dist --no-interaction --no-progress
+      - run: composer update --with "orchestra/testbench:^${{ matrix.testbench }}.0" --prefer-dist --no-interaction --no-progress
         working-directory: packages/laravel
       - run: vendor/bin/phpunit
         working-directory: packages/laravel
@@ -159,7 +169,11 @@ jobs:
       - run: cargo test --locked --features ai
 
   laravel-go:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     defaults:
       run:
@@ -170,8 +184,10 @@ jobs:
           persist-credentials: false
       # The runner's Go downloads the toolchain that go.mod asks for.
       - run: go mod tidy -diff
+        if: runner.os == 'Linux'
       - run: go vet ./...
       - run: test -z "$(gofmt -l .)"
+        if: runner.os == 'Linux'
       - run: go test -race ./...
 
   accuracy:

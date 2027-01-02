@@ -186,7 +186,11 @@ impl PendingTranscription<'_> {
         let driver = self.otolith.driver(&self.driver)?;
         let limit = self.otolith.config.max_file_bytes;
         let path = laravel::config().app.base_path.join(&self.path);
-        let size = std::fs::metadata(&path)?.len();
+        let metadata = tokio::fs::metadata(&path).await?;
+        if !metadata.is_file() {
+            return Err(abort_with(422, "The audio path is not a regular file."));
+        }
+        let size = metadata.len();
         if size > limit {
             return Err(abort_with(
                 413,

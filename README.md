@@ -11,7 +11,7 @@ Plan, phases, items and completion status live in the [Otolith Roadmap project](
 - `crates/otolith-cli/` — `otolith` binary: `transcribe`, `models` and `serve` commands.
 - `crates/otolith-wasm/` — browser build of the engine (wasm32).
 - `web/` — TypeScript browser package (`otolith`): Web Worker engine, microphone/file capture, model cache and an accessible unstyled `<otolith-transcriber>` element.
-- `packages/laravel/` — Composer package (`otolith/laravel`, mirrored to `lapayrus/otolith-laravel`): Blade and Livewire microphone/file components.
+- `packages/laravel/` — Composer package (`otolith/laravel`, mirrored to `lapayrus/otolith-laravel`): Blade and Livewire microphone/file components, and a server API with named drivers.
 - `packages/laravel-rust/` — package for Laravel for Rust (`otolith-laravel`), with its own Cargo workspace.
 - `packages/laravel-go/` — package for Laravel for Go.
 
@@ -20,15 +20,15 @@ Plan, phases, items and completion status live in the [Otolith Roadmap project](
 Offline models and online services plug in at different places.
 
 - **Another tinyasr model:** add an asset to `models.json`, then run `npm run generate` in `web/`.
-- **Another offline engine** (Whisper, for example): implement `otolith::Recognizer`, add it to `ModelManager::load`, and set `"engine": "<name>"` on its assets in `models.json`. The CLI, `otolith serve` and the Laravel Rust package then run it, and so does every client of `otolith serve`. Assets must be single gzip files from the catalog's source, and the browser build only runs tinyasr.
+- **Another offline engine** (Whisper, for example): implement `otolith::Recognizer`, add it to `ModelManager::load`, and set `"engine": "<name>"` on its assets in `models.json`. The CLI, `otolith serve` and the Laravel Rust package then run it, and so do the PHP and Go packages through `otolith serve`. Override `Recognizer::transcribe_file` too if the engine accepts audio in pieces, so long recordings stay out of memory. Assets must be single gzip files from the catalog's source, and the browser build only runs tinyasr.
 - **An online service that Laravel's AI SDK supports:** nothing to write. Set `OTOLITH_DRIVER=ai:openai`, `ai:gemini` or `ai:eleven`.
-- **Anything else, in one application or package:** implement the Laravel package's `Driver` and register it by name. See the [Rust](packages/laravel-rust/README.md#drivers) and [Go](packages/laravel-go/README.md#drivers) guides.
+- **Anything else, in one application or package:** implement the Laravel package's `Driver` and register it by name. See the [PHP](packages/laravel/README.md#drivers), [Rust](packages/laravel-rust/README.md#drivers) and [Go](packages/laravel-go/README.md#drivers) guides.
 
 Audio leaves the server only when an application selects an online driver.
 
 ## Audio decoding
 
-`otolith::decode_file` and `otolith::decode_bytes` decode MP3, AAC-LC (MP4/M4A), FLAC, WAV, OGG/Vorbis and WebM/Opus to mono 16 kHz `f32` samples for `Engine::transcribe`. `decode_file_with_limit` returns `Error::Limit` once the decoded audio exceeds a sample cap; native decoding stops within about five seconds of the cap (to allow codec delay and end-padding trims) and the `ffmpeg` fallback stops reading at the cap.
+`otolith::decode_file` and `otolith::decode_bytes` decode MP3, AAC-LC (MP4/M4A), FLAC, WAV, OGG/Vorbis and WebM/Opus to mono 16 kHz `f32` samples for `Engine::transcribe`. `decode_file_with_limit` returns `Error::Limit` once the decoded audio exceeds a sample cap; native decoding stops within about five seconds of the cap (to allow codec delay and end-padding trims) and the `ffmpeg` fallback stops reading at the cap. `AudioFile` with `Engine::transcribe_file` keeps recordings over ten minutes out of memory: it decodes them once to check them and again, in pieces, while transcribing.
 
 Opus uses the pure-Rust `symphonia-opus` decoder, which plugs into Symphonia's Ogg, WebM and MP4 demuxers and matched libopus within 1e-6 on our fixture at about the same speed. On that 1.5 s stereo clip, the alternative pure-Rust `opus-decoder` crate also matched libopus (~2e-5 max error) but decoded ~220x slower, while libopus itself requires the system library. Other formats are passed to `ffmpeg` when it is installed and on `PATH`.
 
@@ -151,7 +151,7 @@ RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --tar
 (cd packages/laravel && composer update && vendor/bin/phpunit)
 ```
 
-`npm test` in `web/` builds the wasm variants and bundles the package, then runs Node unit tests and Chrome browser tests against the pinned models (fetch `en-ru-uk.tzf.gz`, `ar.tzf.gz`, `silero_vad.onnx.gz` and `tinypar.tpar.gz` first). Install nightly with `rustup toolchain install nightly --component rust-src` and run `npm run build:threads` before the tests to also build and test the opt-in threaded wasm modules. `npm run build:laravel` copies the browser runtime into `packages/laravel/resources/dist`, which is committed because Composer downloads do not run npm.
+`npm test` in `web/` builds the wasm variants and bundles the package, then runs Node unit tests and Chrome browser tests against the pinned models (fetch `en-ru-uk.tzf.gz`, `ar.tzf.gz`, `silero_vad.onnx.gz` and `tinypar.tpar.gz` first). Install nightly with `rustup toolchain install nightly --component rust-src` and run `npm run build:threads` before the tests to also build and test the opt-in threaded wasm modules. `test/engines.test.ts` also needs Playwright's Firefox and WebKit (`npx playwright-core install --with-deps firefox webkit`); on systems without WebKit support, set `OTOLITH_BROWSERS=chromium,firefox`. `npm run build:laravel` copies the browser runtime and model list into `packages/laravel/resources/dist`, which is committed because Composer downloads do not run npm.
 
 Models are not committed. Fetch pinned, SHA-256-checked models into a cache directory:
 

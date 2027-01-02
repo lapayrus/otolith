@@ -2,11 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
-use laravel::abort_with;
 use laravel::task;
-use otolith::{
-    AudioFile, Error, ModelManager, Options, Recognizer, SAMPLE_RATE, Transcript,
-};
+use laravel::{ErrorContext, abort_with};
+use otolith::{AudioFile, Error, ModelManager, Options, Recognizer, SAMPLE_RATE, Transcript};
 use tokio::sync::Semaphore;
 
 use crate::{Driver, OtolithConfig};
@@ -88,10 +86,15 @@ impl Driver for LocalDriver {
                 shared.transcribe(&path, &options)
             })
             .await?;
-            result.map_err(|error| match error {
-                Error::Audio(_) | Error::Language(_) => abort_with(422, error.to_string()),
-                Error::Limit(_) => abort_with(413, error.to_string()),
-                Error::Model(_) => error.into(),
+            result.or_else(|error| match error {
+                // Users see the message. The detail names server paths, so it is
+                // context, which Laravel only logs and shows in debug mode.
+                Error::Audio(detail) => {
+                    Err(abort_with(422, "The audio file could not be read.")).context(detail)
+                }
+                Error::Language(_) => Err(abort_with(422, error.to_string())),
+                Error::Limit(_) => Err(abort_with(413, error.to_string())),
+                Error::Model(_) => Err(error.into()),
             })
         })
     }

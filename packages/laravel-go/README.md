@@ -37,7 +37,7 @@ For `local`, keep the server running as the same user, for example with systemd:
 otolith serve --language en --idle-timeout 0
 ```
 
-One server loads one model. The package does not start the server, and does not support Windows named pipes yet.
+One server loads one model. The package does not start the server. On Windows it uses the server's named pipe.
 
 To add another model or service, implement `otolith.Driver` and register it:
 
@@ -56,7 +56,7 @@ A package does the same in its `Register` method.
 | --- | --- | --- |
 | `OTOLITH_DRIVER` | `local` | Default driver; an unknown name fails on first use |
 | `OTOLITH_LANGUAGE` | none | Default spoken language; when unset, the driver decides |
-| `OTOLITH_SOCKET` | same path as `otolith serve` | Server socket (`local`) |
+| `OTOLITH_SOCKET` | same path as `otolith serve` | Server socket or named pipe (`local`) |
 | `OTOLITH_TIMEOUT` | `330` | Seconds allowed for one transcription |
 | `OTOLITH_MAX_FILE_BYTES` | `104857600` | Largest file, for every driver |
 

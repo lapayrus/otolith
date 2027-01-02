@@ -90,7 +90,7 @@ type Config struct {
 	// Language is the default spoken language, from OTOLITH_LANGUAGE. When it
 	// is empty, the driver decides.
 	Language string
-	// Socket is the otolith serve socket, from OTOLITH_SOCKET. Defaults to the
+	// Socket is the otolith serve socket or Windows named pipe, from OTOLITH_SOCKET. Defaults to the
 	// path that otolith serve picks for the same user.
 	Socket string
 	// MaxFileBytes is the largest accepted audio file for every driver, from
@@ -139,7 +139,7 @@ func (o *Otolith) Register(app *laravel.Registrar) error {
 		return errors.New("otolith: OTOLITH_TIMEOUT must be at least 1")
 	}
 	if cfg.Socket == "" {
-		cfg.Socket = defaultSocket(env.String("XDG_RUNTIME_DIR"))
+		cfg.Socket = defaultSocket(env)
 	}
 	app.Services(&service{cfg: cfg, drivers: For(app)})
 	return nil
@@ -212,6 +212,9 @@ func (p *Pending) Transcribe(ctx context.Context) (*Transcript, error) {
 	info, err := os.Stat(req.Path)
 	if err != nil {
 		return nil, fmt.Errorf("otolith: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, &Error{Kind: "audio", Message: "the audio path is not a regular file"}
 	}
 	if limit := int64(p.service.cfg.MaxFileBytes); info.Size() > limit {
 		return nil, &Error{Kind: "limit", Message: fmt.Sprintf("the audio file is %d bytes; the limit is %d bytes", info.Size(), limit)}

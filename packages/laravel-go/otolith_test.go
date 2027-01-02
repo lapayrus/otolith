@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,17 +40,7 @@ func newApp(t testing.TB, env map[string]string) *laraveltest.Client {
 // serve answers one request like otolith serve and returns what it received.
 func serve(t testing.TB, reply string) (string, <-chan map[string]any) {
 	t.Helper()
-	// Unix socket paths are short; t.TempDir can exceed the limit.
-	dir, err := os.MkdirTemp("", "oto")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	socket := filepath.Join(dir, "s")
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
+	socket, listener := listen(t)
 	t.Cleanup(func() { listener.Close() })
 	requests := make(chan map[string]any, 1)
 	go func() {
@@ -127,6 +116,9 @@ func TestUnknownDriversAndLargeFilesAreRefused(t *testing.T) {
 	ctx := newApp(t, map[string]string{"OTOLITH_MAX_FILE_BYTES": "10"}).Context()
 	if _, err := otolith.From(ctx).Driver("typo"); err == nil {
 		t.Fatal("want an error for an unknown driver")
+	}
+	if _, err := otolith.From(ctx).File(t.TempDir()).Driver("echo").Transcribe(ctx); err == nil {
+		t.Fatal("want an error for a directory")
 	}
 	_, err := otolith.From(ctx).File(sample).Driver("echo").Transcribe(ctx)
 	if failure, ok := errors.AsType[*otolith.Error](err); !ok || failure.Kind != "limit" {
