@@ -91,6 +91,17 @@ impl Transcript {
         }
     }
 
+    /// Build a transcript from plain text, for services that return no word
+    /// timestamps. Words and paragraphs are empty, so subtitles are too.
+    pub fn from_text(text: impl Into<String>) -> Self {
+        Self {
+            language: None,
+            text: text.into(),
+            words: Vec::new(),
+            paragraphs: Vec::new(),
+        }
+    }
+
     /// Attach the language code used for this transcript.
     pub fn with_language(mut self, language: impl Into<String>) -> Self {
         self.language = Some(language.into());

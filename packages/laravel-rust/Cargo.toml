@@ -1,0 +1,20 @@
+[package]
+name = "otolith-laravel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+description = "Speech-to-text for Laravel for Rust: private on-device models, online providers and custom drivers."
+repository = "https://github.com/lapayrus/otolith"
+
+[features]
+# Online providers through Laravel's AI SDK (`ai:openai`, `ai:gemini`, ...).
+ai = ["laravel-rust/ai"]
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false }
+laravel-rust = { version = "0.7", default-features = false }
+otolith = { version = "0.1", path = "../../crates/otolith" }
+tokio = { version = "1", features = ["sync"] }
+
+[workspace]

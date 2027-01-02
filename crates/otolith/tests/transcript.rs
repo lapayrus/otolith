@@ -136,3 +136,12 @@ fn invalid_model_bytes_return_model_error() {
         .expect("expected model error");
     assert!(matches!(error, Error::Model(_)));
 }
+
+#[test]
+fn plain_text_transcript_has_no_timestamps() {
+    let transcript = Transcript::from_text("Hello world.").with_language("en");
+    assert_eq!(transcript.text(), "Hello world.");
+    assert_eq!(transcript.language(), Some("en"));
+    assert!(transcript.words().is_empty());
+    assert_eq!(transcript.to_srt(), "");
+}

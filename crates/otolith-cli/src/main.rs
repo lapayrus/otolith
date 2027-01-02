@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use otolith::{
-    Engine, Error, ModelCatalog, ModelManager, ModelSource, Options, Transcript, decode_bytes,
+    Error, ModelAsset, ModelCatalog, ModelManager, ModelSource, Options, Transcript, decode_bytes,
     decode_file,
 };
 
@@ -225,16 +225,8 @@ fn transcribe(args: TranscribeArgs, model_options: &ModelOptions) -> Result<(), 
     validate_target(&manager, language.as_deref(), model.as_deref())?;
 
     let pcm = read_audio(&input)?;
-    let paths = match (&language, &model) {
-        (Some(code), None) => manager.engine_paths(code)?,
-        (None, Some(name)) | (Some(_), Some(name)) => manager.engine_paths_for_asset(name)?,
-        (None, None) => unreachable!("target checked above"),
-    };
-
-    let mut engine = Engine::from_files(paths)?;
-    if let Some(threads) = threads {
-        engine.set_threads(threads);
-    }
+    let asset = selected_asset(&manager, language.as_deref(), model.as_deref())?;
+    let engine = manager.load(&asset.file, threads)?;
     let mut options = Options::default();
     if let Some(code) = &language {
         options = options.language(code);
@@ -275,8 +267,8 @@ fn validate_target(
         (None, None) => unreachable!("target checked above"),
     }
     if let Some(code) = language {
-        let languages = selected_languages(manager, language, model)?;
-        if resolve_language(&languages, code).is_none() {
+        let asset = selected_asset(manager, language, model)?;
+        if resolve_language(&asset.languages, code).is_none() {
             return Err(CliError::new(
                 EXIT_LANGUAGE,
                 format!("language {code:?} is not supported by the selected model"),
@@ -286,18 +278,15 @@ fn validate_target(
     Ok(())
 }
 
-pub(crate) fn selected_languages(
-    manager: &ModelManager,
+/// The model to load: `--model` when given, else the one for `--language`.
+pub(crate) fn selected_asset<'a>(
+    manager: &'a ModelManager,
     language: Option<&str>,
     model: Option<&str>,
-) -> Result<Vec<String>, CliError> {
+) -> Result<&'a ModelAsset, Error> {
     match (language, model) {
-        (_, Some(name)) => Ok(manager.catalog().asset(name)?.languages.clone()),
-        (Some(code), None) => Ok(manager
-            .catalog()
-            .asset_for_language(code)?
-            .languages
-            .clone()),
+        (_, Some(name)) => manager.catalog().asset(name),
+        (Some(code), None) => manager.catalog().asset_for_language(code),
         (None, None) => unreachable!("target checked above"),
     }
 }

@@ -1,6 +1,6 @@
 # Otolith
 
-Private speech-to-text for Laravel, then Go and Rust. One Rust core ([tinyasr](https://github.com/dkaraush/tinyasr), pinned as `crates/otolith-engine`) with native and browser builds.
+Private speech-to-text packages for [Laravel PHP](https://laravel.com), [Laravel Go](https://laravel.com/go) and [Laravel Rust](https://laravel.com/rust). One Rust core ([tinyasr](https://github.com/dkaraush/tinyasr), pinned as `crates/otolith-engine`) with native and browser builds.
 
 Plan, phases, items and completion status live in the [Otolith Roadmap project](https://github.com/users/lapayrus/projects/8) (phase items are tracked as GitHub issues #1-#45).
 
@@ -11,6 +11,19 @@ Plan, phases, items and completion status live in the [Otolith Roadmap project](
 - `crates/otolith-cli/` — `otolith` binary: `transcribe`, `models` and `serve` commands.
 - `crates/otolith-wasm/` — browser build of the engine (wasm32).
 - `web/` — TypeScript browser package (`otolith`): Web Worker engine, microphone/file capture, model cache and an accessible unstyled `<otolith-transcriber>` element.
+- `packages/laravel-rust/` — package for Laravel for Rust (`otolith-laravel`), with its own Cargo workspace.
+- `packages/laravel-go/` — package for Laravel for Go.
+
+## Adding speech models
+
+Offline models and online services plug in at different places.
+
+- **Another tinyasr model:** add an asset to `models.json`, then run `npm run generate` in `web/`.
+- **Another offline engine** (Whisper, for example): implement `otolith::Recognizer`, add it to `ModelManager::load`, and set `"engine": "<name>"` on its assets in `models.json`. The CLI, `otolith serve` and the Laravel Rust package then run it, and so does every client of `otolith serve`. Assets must be single gzip files from the catalog's source, and the browser build only runs tinyasr.
+- **An online service that Laravel's AI SDK supports:** nothing to write. Set `OTOLITH_DRIVER=ai:openai`, `ai:gemini` or `ai:eleven`.
+- **Anything else, in one application or package:** implement the Laravel package's `Driver` and register it by name. See the [Rust](packages/laravel-rust/README.md#drivers) and [Go](packages/laravel-go/README.md#drivers) guides.
+
+Audio leaves the server only when an application selects an online driver.
 
 ## Audio decoding
 
@@ -115,6 +128,8 @@ cargo test -p otolith
 cargo test -p otolith-cli
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
 RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown -p otolith-wasm
+(cd packages/laravel-rust && cargo test && cargo test --features ai)
+(cd packages/laravel-go && go vet ./... && go test ./...)
 cd web && npm ci && npm run typecheck && npm test
 ```
 

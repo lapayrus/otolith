@@ -97,7 +97,27 @@ impl Options {
     }
 }
 
-/// A loaded recognizer and optional language/paragraph models.
+/// A loaded offline speech recognizer.
+///
+/// This is the extension point for local models: the CLI, `otolith serve` and
+/// the Laravel packages only use this trait, so a new engine implements it and
+/// is added to [`crate::ModelManager::load`]. Online services do not belong
+/// here; they are drivers in the Laravel packages.
+pub trait Recognizer: Send + Sync {
+    /// Transcribe mono 16 kHz `f32` samples in `[-1, 1]`.
+    ///
+    /// Return an error for a language the model cannot recognize. Beam width
+    /// and vocabulary are hints that an engine without them may ignore.
+    fn transcribe(&self, pcm: &[f32], options: &Options) -> Result<Transcript, Error>;
+}
+
+impl Recognizer for Engine {
+    fn transcribe(&self, pcm: &[f32], options: &Options) -> Result<Transcript, Error> {
+        Engine::transcribe(self, pcm, options)
+    }
+}
+
+/// The built-in tinyasr recognizer and optional language/paragraph models.
 pub struct Engine {
     models: Models,
     lid: Option<LidModel>,
